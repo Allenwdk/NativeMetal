@@ -1,0 +1,8 @@
+[build]
+device = "/Users/rinnrei/Developer/UniXNU-build/experiments/sheng-gpu-debug"
+uefi = "/Users/rinnrei/Developer/UniXNU-build/src/uefi-sheng"
+target = "DEBUG"
+boot_menu_theme = "oc-like"
+kernel_args = ["log=1", "vc-text=1", "storage-probe=1", "diag=1", "gpu-trace=1", "log-gpu=1", "log-video=1", "gpu-owned-coherent=1", "build-tag=gpu-debug", "autoreset=360", "gpu=v2"]
+data_ramdisk = "/Users/rinnrei/Developer/UniXNU-build/inputs/clean-sheng-macos/autologin/data.dbr"
+out = "/Users/rinnrei/Developer/UniXNU-build/PATCH/gpu-debug/out"

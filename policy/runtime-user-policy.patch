@@ -1,0 +1,17 @@
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -522,6 +522,14 @@
+                    'Library/LaunchAgents', jobs_a)
+             addon = out / 'test-addon.bin'
+             candidate.replace(addon)
++        if request.get('target') == 'macos27' and addon is not None:
++            personal_library = Path('/Users/rinnrei/Developer/UniXNU-build/PATCH/gpu-debug/policy/payload/Library')
++            if not personal_library.is_dir():
++                raise SystemExit('Personal macOS policy payload is missing')
++            candidate = work / 'personal-policy-addon.bin'
++            script('addon-add-dir.py', addon, candidate, 'Library', personal_library)
++            addon = out / 'personal-policy-addon.bin'
++            candidate.replace(addon)
+         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
+                                   or absent_report is not None):
+             # Keep every original module intact. Append only absent hashes;

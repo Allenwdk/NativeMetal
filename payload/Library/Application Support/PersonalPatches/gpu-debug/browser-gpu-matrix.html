@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GPU_MATRIX_RUNNING</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: linear-gradient(135deg, #0b132b 0%, #1c2541 45%, #3a506b 100%);
+    color: #f0f4f8;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+    overflow: hidden;
+    width: 100vw;
+    height: 100vh;
+    padding: 16px;
+  }
+  .bg-orb {
+    position: fixed;
+    border-radius: 50%;
+    filter: blur(28px);
+    opacity: 0.85;
+    pointer-events: none;
+    will-change: transform;
+  }
+  #orb1 { width: 320px; height: 320px; background: #ff3b30; top: 40px; left: 80px; }
+  #orb2 { width: 340px; height: 340px; background: #34c759; top: 180px; left: 420px; }
+  #orb3 { width: 300px; height: 300px; background: #0a84ff; top: 90px; left: 760px; }
+  .grid {
+    position: relative;
+    z-index: 2;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+    height: calc(100vh - 32px);
+  }
+  .glass-card {
+    background: rgba(255, 255, 255, 0.14);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    backdrop-filter: blur(18px) saturate(180%);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 18px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .glass-3d {
+    transform-style: preserve-3d;
+    will-change: transform;
+    mix-blend-mode: screen;
+    background: rgba(120, 210, 255, 0.20);
+    -webkit-backdrop-filter: blur(12px) contrast(120%);
+    backdrop-filter: blur(12px) contrast(120%);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 12px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+  h2 { font-size: 15px; font-weight: 600; letter-spacing: 0.2px; }
+  canvas {
+    width: 100%;
+    height: 190px;
+    border-radius: 10px;
+    background: #080c14;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+  #status {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    color: #d9f99d;
+  }
+</style>
+</head>
+<body>
+<div class="bg-orb" id="orb1"></div>
+<div class="bg-orb" id="orb2"></div>
+<div class="bg-orb" id="orb3"></div>
+<div class="grid">
+  <div class="glass-card">
+    <h2>1. WebGL 1/2 (Shader + Texture + FBO Readback)</h2>
+    <canvas id="glCanvas" width="384" height="192"></canvas>
+    <div id="glInfo" style="font-size:12px;opacity:0.9;">Initializing WebGL...</div>
+  </div>
+  <div class="glass-card">
+    <h2>2. Canvas2D (Paths + Text + High-Freq Resize)</h2>
+    <canvas id="c2dCanvas" width="384" height="192"></canvas>
+    <div id="c2dInfo" style="font-size:12px;opacity:0.9;">Initializing Canvas2D...</div>
+  </div>
+  <div class="glass-card">
+    <h2>3. CSS backdrop-filter / Liquid Glass + 3D Layers</h2>
+    <div class="glass-3d" id="glassLayer1">Liquid Glass Layer A — blur(18px) saturate(180%)</div>
+    <div class="glass-3d" id="glassLayer2">Liquid Glass Layer B — 3D Perspective + mix-blend-mode</div>
+    <div id="cssInfo" style="font-size:12px;opacity:0.9;">Checking CSS compositing...</div>
+  </div>
+  <div class="glass-card">
+    <h2>4. rAF 120 Hz Frame Pacing Telemetry</h2>
+    <div id="status">Running 120 Hz pacing window...</div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  const params = new URLSearchParams(window.location.search);
+  const durMs = Math.max(1500, Math.min(8000, parseInt(params.get("dur") || "4500", 10) || 4500));
+  const isRecovery = params.get("recovery") === "1";
+
+  function pct(sorted, p) {
+    if (!sorted.length) return 0;
+    const idx = (p / 100.0) * (sorted.length - 1);
+    const lo = Math.floor(idx), hi = Math.ceil(idx);
+    const frac = idx - lo;
+    return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+  }
+
+  // ---- 1. WebGL 1/2 Triangle + Texture + FBO Test ----
+  const glCanvas = document.getElementById("glCanvas");
+  const glOpts = { antialias: false, alpha: true, preserveDrawingBuffer: true };
+  let gl = glCanvas.getContext("webgl2", glOpts);
+  let webglVer = gl ? 2 : 0;
+  if (!gl) {
+    gl = glCanvas.getContext("webgl", glOpts) || glCanvas.getContext("experimental-webgl", glOpts);
+    if (gl) webglVer = 1;
+  }
+
+  let webglRenderer = "";
+  let webglVendor = "";
+  let swRenderer = false;
+  let webglFboOk = false;
+  let webglMainOk = false;
+  let webglError = "";
+  let glProg = null, glTexFbo = null, glVbo = null, glAngleLoc = null;
+
+  function compileShader(g, type, src) {
+    const s = g.createShader(type);
+    g.shaderSource(s, src);
+    g.compileShader(s);
+    if (!g.getShaderParameter(s, g.COMPILE_STATUS)) {
+      throw new Error("shader:" + g.getShaderInfoLog(s));
+    }
+    return s;
+  }
+
+  if (gl) {
+    try {
+      webglRenderer = String(gl.getParameter(gl.RENDERER) || "");
+      webglVendor = String(gl.getParameter(gl.VENDOR) || "");
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        const unmasked = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "");
+        if (unmasked) webglRenderer = unmasked;
+      }
+      const rLow = webglRenderer.toLowerCase();
+      swRenderer = (rLow.indexOf("swiftshader") >= 0 || rLow.indexOf("llvmpipe") >= 0 ||
+                    rLow.indexOf("software") >= 0 || rLow.indexOf("cpu") >= 0);
+
+      const vsSrc =
+        "attribute vec2 aPos; attribute vec2 aUv; uniform float uAng; varying vec2 vUv;" +
+        "void main(){" +
+        " float c=cos(uAng), s=sin(uAng);" +
+        " vec2 p=vec2(aPos.x*c-aPos.y*s, aPos.x*s+aPos.y*c);" +
+        " vUv=aUv; gl_Position=vec4(p,0.0,1.0);" +
+        "}";
+      const fsSrc =
+        "precision mediump float; uniform sampler2D uTex; varying vec2 vUv;" +
+        "void main(){ gl_FragColor=texture2D(uTex, vUv); }";
+      const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+      const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+      glProg = gl.createProgram();
+      gl.attachShader(glProg, vs);
+      gl.attachShader(glProg, fs);
+      gl.linkProgram(glProg);
+      if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
+        throw new Error("link:" + gl.getProgramInfoLog(glProg));
+      }
+      gl.useProgram(glProg);
+      glAngleLoc = gl.getUniformLocation(glProg, "uAng");
+
+      // Source 2x2 RGBA8 texture: TL=Red, TR=Green, BL=Blue, BR=Yellow
+      const srcPixels = new Uint8Array([
+        240, 32, 32, 255,    32, 240, 32, 255,
+        32, 64, 240, 255,   240, 224, 32, 255
+      ]);
+      const srcTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, srcTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, srcPixels);
+
+      // Full-quad VBO (pos x,y, uv u,v)
+      glVbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, glVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+        -1, -1, 0, 0,   1, -1, 1, 0,  -1,  1, 0, 1,
+        -1,  1, 0, 1,   1, -1, 1, 0,   1,  1, 1, 1
+      ]), gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(glProg, "aPos");
+      const aUv = gl.getAttribLocation(glProg, "aUv");
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(aUv);
+      gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 16, 8);
+
+      // Offscreen 64x64 FBO render-to-texture + readPixels check
+      glTexFbo = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, glTexFbo);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 64, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, glTexFbo, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        throw new Error("fbo_incomplete");
+      }
+      gl.viewport(0, 0, 64, 64);
+      gl.bindTexture(gl.TEXTURE_2D, srcTex);
+      gl.uniform1f(glAngleLoc, 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      const fboPx = new Uint8Array(4 * 4);
+      const q00 = new Uint8Array(4), q10 = new Uint8Array(4), q01 = new Uint8Array(4), q11 = new Uint8Array(4);
+      gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, q00);
+      gl.readPixels(48, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, q10);
+      gl.readPixels(16, 48, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, q01);
+      gl.readPixels(48, 48, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, q11);
+      webglFboOk = (q00[0] > 180 && q00[1] < 80 && q10[1] > 180 && q10[0] < 80 &&
+                    q01[2] > 180 && q01[0] < 80 && q11[0] > 180 && q11[1] > 180);
+
+      // Render FBO texture onto main canvas + readback check
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+      gl.clearColor(0.05, 0.08, 0.14, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.bindTexture(gl.TEXTURE_2D, glTexFbo);
+      gl.uniform1f(glAngleLoc, 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.readPixels(Math.floor(glCanvas.width * 0.25), Math.floor(glCanvas.height * 0.25), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, fboPx);
+      webglMainOk = (fboPx[0] > 180 && fboPx[1] < 80 && fboPx[3] > 200);
+      const errCode = gl.getError();
+      if (errCode !== gl.NO_ERROR) webglError = "glError=" + errCode;
+    } catch (e) {
+      webglError = String(e && e.message ? e.message : e);
+    }
+  } else {
+    webglError = "no_webgl_context";
+  }
+  const webglOk = (webglVer >= 1 && !swRenderer && webglFboOk && webglMainOk && !webglError);
+  document.getElementById("glInfo").textContent =
+    "WebGL" + webglVer + " | ok=" + webglOk + " fbo=" + webglFboOk + " main=" + webglMainOk +
+    " sw=" + swRenderer + " | " + (webglRenderer || webglError);
+
+  // ---- 2. Canvas2D Paths + Typography + High-Freq Resize ----
+  const c2dCanvas = document.getElementById("c2dCanvas");
+  const ctx = c2dCanvas.getContext("2d", { willReadFrequently: true });
+  let canvas2dOk = false;
+  let resizeCycles = 0;
+  function drawCanvas2D(phase) {
+    if (!ctx) return;
+    const w = c2dCanvas.width, h = c2dCanvas.height;
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, "#102a43");
+    grad.addColorStop(0.5, "#1f6feb");
+    grad.addColorStop(1, "#ff6b6b");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.save();
+    ctx.strokeStyle = "#fde047";
+    ctx.lineWidth = 3;
+    ctx.shadowColor = "rgba(0,0,0,0.45)";
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.moveTo(16, h * 0.5);
+    ctx.bezierCurveTo(w * 0.3, h * (0.15 + 0.2 * Math.sin(phase)),
+                      w * 0.7, h * (0.85 - 0.2 * Math.cos(phase)),
+                      w - 16, h * 0.5);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 18px -apple-system, sans-serif";
+    ctx.fillText("NativeMetal A740 120Hz", 18, 34);
+    ctx.fillStyle = "#4ade80";
+    ctx.fillRect(18 + ((phase * 48) % Math.max(40, w - 96)), h - 32, 64, 16);
+  }
+  if (ctx) {
+    const sizes = [[320, 160], [480, 240], [640, 320], [384, 192], [512, 256], [384, 192]];
+    for (let i = 0; i < sizes.length; i++) {
+      c2dCanvas.width = sizes[i][0];
+      c2dCanvas.height = sizes[i][1];
+      drawCanvas2D(i * 0.7);
+      resizeCycles++;
+    }
+    const px = ctx.getImageData(0, 0, 64, 64).data;
+    let nonZero = 0, distinct = new Set();
+    for (let i = 0; i < px.length; i += 16) {
+      if (px[i] + px[i + 1] + px[i + 2] > 20) nonZero++;
+      distinct.add((px[i] >> 4) + "," + (px[i + 1] >> 4) + "," + (px[i + 2] >> 4));
+    }
+    canvas2dOk = (resizeCycles === sizes.length && nonZero > 100 && distinct.size >= 3);
+  }
+  document.getElementById("c2dInfo").textContent =
+    "Canvas2D ok=" + canvas2dOk + " | resizes=" + resizeCycles;
+
+  // ---- 3. CSS backdrop-filter / Liquid Glass Check ----
+  const cssBackdropSupported =
+    (typeof CSS !== "undefined" && typeof CSS.supports === "function") &&
+    (CSS.supports("backdrop-filter", "blur(16px)") || CSS.supports("-webkit-backdrop-filter", "blur(16px)"));
+  const gl1 = document.getElementById("glassLayer1");
+  const gl2 = document.getElementById("glassLayer2");
+  const orb1 = document.getElementById("orb1");
+  const orb2 = document.getElementById("orb2");
+  const orb3 = document.getElementById("orb3");
+  const cs = window.getComputedStyle(gl1);
+  const bfVal = String(cs.backdropFilter || cs.webkitBackdropFilter || "");
+  const cssBackdropOk = cssBackdropSupported && bfVal.indexOf("blur") >= 0;
+  document.getElementById("cssInfo").textContent =
+    "backdrop-filter ok=" + cssBackdropOk + " | computed=" + (bfVal || "none");
+
+  // ---- 4. 120 Hz requestAnimationFrame Pacing Loop ----
+  const deltas = [];
+  const deadlineMs = 8.333;
+  let startTs = 0, prevTs = 0, frames = 0, missed = 0, reported = false;
+  const statusEl = document.getElementById("status");
+
+  function tick(ts) {
+    if (!startTs) { startTs = ts; prevTs = ts; }
+    else {
+      const dt = ts - prevTs;
+      prevTs = ts;
+      if (dt > 0 && dt < 2000) {
+        deltas.push(dt);
+        if (dt > deadlineMs) missed++;
+      }
+      frames++;
+    }
+    const elapsed = ts - startTs;
+    const phase = elapsed * 0.0025;
+
+    // Keep WebGL, Canvas2D, and CSS 3D/backdrop-filter animating every frame
+    if (gl && glProg && glTexFbo) {
+      gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+      gl.clearColor(0.05, 0.08, 0.14, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(glProg);
+      gl.bindTexture(gl.TEXTURE_2D, glTexFbo);
+      gl.uniform1f(glAngleLoc, phase * 0.6);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    }
+    drawCanvas2D(phase);
+    orb1.style.transform = "translate3d(" + (Math.sin(phase) * 90).toFixed(1) + "px," + (Math.cos(phase) * 45).toFixed(1) + "px,0)";
+    orb2.style.transform = "translate3d(" + (Math.cos(phase * 1.2) * 80).toFixed(1) + "px," + (Math.sin(phase) * 60).toFixed(1) + "px,0)";
+    orb3.style.transform = "translate3d(" + (Math.sin(phase * 0.8) * 70).toFixed(1) + "px," + (Math.cos(phase * 1.1) * 55).toFixed(1) + "px,0)";
+    gl1.style.transform = "perspective(600px) rotateY(" + (Math.sin(phase) * 8).toFixed(1) + "deg)";
+    gl2.style.transform = "perspective(600px) rotateX(" + (Math.cos(phase) * 8).toFixed(1) + "deg)";
+
+    if (!reported && elapsed >= durMs) {
+      reported = true;
+      const sorted = deltas.slice().sort(function (a, b) { return a - b; });
+      const avgFps = elapsed > 0 ? (frames * 1000.0 / elapsed) : 0;
+      const p50 = pct(sorted, 50), p95 = pct(sorted, 95), p99 = pct(sorted, 99), p999 = pct(sorted, 99.9);
+      const longest = sorted.length ? sorted[sorted.length - 1] : 0;
+      const payload = {
+        recovery: isRecovery,
+        webgl_ver: webglVer,
+        webgl_ok: webglOk,
+        webgl_fbo_ok: webglFboOk,
+        webgl_main_ok: webglMainOk,
+        sw_renderer: swRenderer,
+        webgl_renderer: webglRenderer.slice(0, 64),
+        webgl_err: webglError.slice(0, 48),
+        canvas2d_ok: canvas2dOk,
+        canvas2d_resizes: resizeCycles,
+        css_backdrop_ok: cssBackdropOk,
+        frames: frames,
+        elapsed_ms: Number(elapsed.toFixed(1)),
+        avg_fps: Number(avgFps.toFixed(2)),
+        p50_ms: Number(p50.toFixed(2)),
+        p95_ms: Number(p95.toFixed(2)),
+        p99_ms: Number(p99.toFixed(2)),
+        one_pct_low_fps: Number((p99 > 0 ? 1000.0 / p99 : 0).toFixed(2)),
+        pt_one_pct_low_fps: Number((p999 > 0 ? 1000.0 / p999 : 0).toFixed(2)),
+        longest_ms: Number(longest.toFixed(2)),
+        missed: missed
+      };
+      const json = JSON.stringify(payload);
+      document.title = "GPU_MATRIX_DONE:" + json;
+      statusEl.textContent = "DONE (" + (isRecovery ? "RECOVERY" : "PRIMARY") + ")\n" +
+        "WebGL" + webglVer + "=" + webglOk + " Canvas2D=" + canvas2dOk + " CSS=" + cssBackdropOk + "\n" +
+        "frames=" + frames + " avg_fps=" + payload.avg_fps + " p50=" + payload.p50_ms + "ms p95=" + payload.p95_ms +
+        "ms p99=" + payload.p99_ms + "ms missed=" + missed;
+    }
+    window.requestAnimationFrame(tick);
+  }
+  window.requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

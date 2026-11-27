@@ -1,0 +1,5 @@
+{
+  "upstream_source_sha256": "800e30a6d622a08ec98e894eb4d2d494a070ab797dfae65565f00f32c5fb491a",
+  "upstream_commit": "b64e8b24d830cdfc75c6d7813fc87f1e2e4423ce",
+  "overlay_sha256": "52194ba4774ad1e25ae8092ac342f18a6d8ebe2cefc15f667bcf0042967cd3e9"
+}
