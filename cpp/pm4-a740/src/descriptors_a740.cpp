@@ -282,53 +282,6 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_BGRG422:
             hw_fmt = FMT6_G8R8B8R8_422_UNORM;
             return true;
-        // Desktop BC1-BC7 4x4 block-compressed formats (Mesa 85fda3b36405 fd6_format_table.c:308-329).
-        case NM_FMT_BC1_RGBA:
-            hw_fmt = FMT6_DXT1;
-            return true;
-        case NM_FMT_BC1_RGBA_SRGB:
-            hw_fmt = FMT6_DXT1;
-            srgb = true;
-            return true;
-        case NM_FMT_BC2_RGBA:
-            hw_fmt = FMT6_DXT3;
-            return true;
-        case NM_FMT_BC2_RGBA_SRGB:
-            hw_fmt = FMT6_DXT3;
-            srgb = true;
-            return true;
-        case NM_FMT_BC3_RGBA:
-            hw_fmt = FMT6_DXT5;
-            return true;
-        case NM_FMT_BC3_RGBA_SRGB:
-            hw_fmt = FMT6_DXT5;
-            srgb = true;
-            return true;
-        case NM_FMT_BC4_R_UNORM:
-            hw_fmt = FMT6_RGTC1_UNORM_FAST;
-            return true;
-        case NM_FMT_BC4_R_SNORM:
-            hw_fmt = FMT6_RGTC1_SNORM_FAST;
-            return true;
-        case NM_FMT_BC5_RG_UNORM:
-            hw_fmt = FMT6_RGTC2_UNORM_FAST;
-            return true;
-        case NM_FMT_BC5_RG_SNORM:
-            hw_fmt = FMT6_RGTC2_SNORM_FAST;
-            return true;
-        case NM_FMT_BC6H_RGB_FLOAT:
-            hw_fmt = FMT6_BPTC_FLOAT;
-            return true;
-        case NM_FMT_BC6H_RGB_UFLOAT:
-            hw_fmt = FMT6_BPTC_UFLOAT;
-            return true;
-        case NM_FMT_BC7_RGBA_UNORM:
-            hw_fmt = FMT6_BPTC;
-            return true;
-        case NM_FMT_BC7_RGBA_UNORM_SRGB:
-            hw_fmt = FMT6_BPTC;
-            srgb = true;
-            return true;
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:
             hw_fmt = FMT6_R8_G8B8_2PLANE_420_UNORM;

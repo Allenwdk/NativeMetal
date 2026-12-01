@@ -4641,18 +4641,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     (src_stride & 0x3Fu) != 0 || (dst_stride & 0x3Fu) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                const uint16_t src_bc = bc_raw_copy_alias_format(src_fmt);
-                const uint16_t dst_bc = bc_raw_copy_alias_format(dst_fmt);
-                if (src_bc != NM_FMT_NONE || dst_bc != NM_FMT_NONE) {
-                    if (src_bc == NM_FMT_NONE || dst_bc != src_bc ||
-                        src_layout != NM_LAYOUT_LINEAR || dst_layout != NM_LAYOUT_LINEAR) {
-                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-                    }
-                    src_fmt = src_bc;
-                    dst_fmt = dst_bc;
-                    width = (width + 3u) / 4u;
-                    height = (height + 3u) / 4u;
-                }
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;
