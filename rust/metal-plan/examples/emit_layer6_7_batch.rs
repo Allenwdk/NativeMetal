@@ -214,6 +214,7 @@ fn main() {
             render_mode: RenderMode::Gmem,
             stencil_clear_value: 0,
             stencil_flags: 0,
+            separate_stencil_attachment: None,
         },
         true,
     )

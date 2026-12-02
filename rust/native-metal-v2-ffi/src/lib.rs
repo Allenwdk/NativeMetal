@@ -3106,6 +3106,25 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex(
     resolve_mask: u32,
     render_array_length: u32,
 ) -> i32 {
+    nm_v2_batch_begin_render_pass_mrt_ex2(
+        batch,
+        desc,
+        resolves_8,
+        resolve_mask,
+        render_array_length,
+        core::ptr::null(),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex2(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPassDesc,
+    resolves_8: *const NmV2RenderAttachmentDesc,
+    resolve_mask: u32,
+    render_array_length: u32,
+    separate_stencil: *const NmV2RenderAttachmentDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -3201,13 +3220,46 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_ex(
         } else {
             None
         };
+        let separate_stencil_attachment = if !separate_stencil.is_null() {
+            if depth_stencil_attachment.is_none() {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let st = unsafe { *separate_stencil };
+            if st.token_id == 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let Some(store_action) = map_store_action_strict(st.store_action) else {
+                return NM_V2_ERR_UNSUPPORTED;
+            };
+            if matches!(
+                store_action,
+                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+            ) {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+            Some(RenderPassAttachment {
+                texture: token_from_raw(
+                    st.token_id,
+                    st.token_generation,
+                    st.token_kind,
+                    st.token_flags,
+                ),
+                resolve_texture: None,
+                load_action: map_load_action(st.load_action),
+                store_action,
+                clear_value: st.clear_value,
+            })
+        } else {
+            None
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.begin_render_pass_from_parts(
+        match p.begin_render_pass_from_parts_ex(
             &colors[..d.color_count as usize],
             depth_stencil_attachment,
+            separate_stencil_attachment,
             d.render_width,
             d.render_height,
             samples,
@@ -13491,6 +13543,175 @@ mod tests {
         assert_eq!(ml.level_pitch[0], 704);
         assert_eq!(ml.level_pitch[1], 384);
         assert_eq!(ml.level_pitch[2], 192);
+    }
+
+    #[test]
+    fn separate_depth_and_stencil_attachments_gmem_and_sysmem_commit() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        let mut rt = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Texture2D as u16,
+                256 * 256 * 4,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                256,
+                256,
+                1024,
+                0,
+                &mut rt,
+            ),
+            NM_V2_OK
+        );
+        let d32_ubwc = metal_plan::layout::compute_ubwc4_layout(
+            256,
+            256,
+            PixelFormat::Depth32Float as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut d32 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                d32_ubwc.total_bo_bytes,
+                4096,
+                PixelFormat::Depth32Float as u16,
+                ImageLayout::Ubwc4 as u16,
+                256,
+                256,
+                d32_ubwc.pixel_pitch,
+                0,
+                &mut d32,
+            ),
+            NM_V2_OK
+        );
+        let s8_layout = metal_plan::layout::compute_tiled63_layout(
+            256,
+            256,
+            PixelFormat::Stencil8 as u16,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut s8 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                s8_layout.total_bo_bytes,
+                4096,
+                PixelFormat::Stencil8 as u16,
+                ImageLayout::Tiled6_3 as u16,
+                256,
+                256,
+                s8_layout.pixel_pitch,
+                0,
+                &mut s8,
+            ),
+            NM_V2_OK
+        );
+
+        for mode in [RenderMode::Gmem as u32, RenderMode::Sysmem as u32] {
+            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+            let mut rp = NmV2RenderPassDesc::default();
+            rp.render_width = 256;
+            rp.render_height = 256;
+            rp.sample_count = 1;
+            rp.render_mode = mode;
+            rp.color_count = 1;
+            rp.colors[0] = NmV2RenderAttachmentDesc {
+                token_id: rt.token_id,
+                token_generation: rt.token_generation,
+                token_kind: rt.token_kind,
+                token_flags: rt.token_flags,
+                load_action: LoadAction::Clear as u32,
+                store_action: StoreAction::Store as u32,
+                clear_value: [0, 0, 0, 0x3F80_0000],
+            };
+            rp.has_depth_stencil = 1;
+            rp.depth_stencil = NmV2RenderAttachmentDesc {
+                token_id: d32.token_id,
+                token_generation: d32.token_generation,
+                token_kind: d32.token_kind,
+                token_flags: d32.token_flags,
+                load_action: LoadAction::Clear as u32,
+                store_action: StoreAction::Store as u32,
+                clear_value: [0x3F80_0000, 0, 0, 0],
+            };
+            rp.stencil_clear_value = 0x5A;
+            rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+                | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+                | ((StoreAction::Store as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+            let sep_st = NmV2RenderAttachmentDesc {
+                token_id: s8.token_id,
+                token_generation: s8.token_generation,
+                token_kind: s8.token_kind,
+                token_flags: s8.token_flags,
+                load_action: LoadAction::Clear as u32,
+                store_action: StoreAction::Store as u32,
+                clear_value: [0x5A, 0, 0, 0],
+            };
+            assert_eq!(
+                nm_v2_batch_begin_render_pass_mrt_ex2(
+                    batch,
+                    &rp,
+                    core::ptr::null(),
+                    0,
+                    0,
+                    &sep_st,
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(nm_v2_batch_set_stencil_store_action(batch, StoreAction::Store as u32), NM_V2_OK);
+            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+            // Second consecutive pass loading both depth & separate stencil (exercises GMEM fusion too)
+            rp.colors[0].load_action = LoadAction::Load as u32;
+            rp.depth_stencil.load_action = LoadAction::Load as u32;
+            rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+                | ((LoadAction::Load as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+                | ((StoreAction::DontCare as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+            let sep_st2 = NmV2RenderAttachmentDesc {
+                load_action: LoadAction::Load as u32,
+                store_action: StoreAction::DontCare as u32,
+                ..sep_st
+            };
+            assert_eq!(
+                nm_v2_batch_begin_render_pass_mrt_ex2(
+                    batch,
+                    &rp,
+                    core::ptr::null(),
+                    0,
+                    0,
+                    &sep_st2,
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+            let mut fence = 0u64;
+            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+            assert!(fence > 0);
+            assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+            nm_v2_batch_destroy(batch);
+        }
+
+        for r in [s8, d32, rt] {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags),
+                NM_V2_OK
+            );
+        }
+        nm_v2_device_destroy(dev);
     }
 
 }

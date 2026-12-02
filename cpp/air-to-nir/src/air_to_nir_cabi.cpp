@@ -1536,11 +1536,19 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 break;
             }
         }
-        if (!entry && target_fn.empty() && mod.entries.size() == 1) {
+        if (!entry && mod.entries.size() == 1 &&
+            (target_fn.empty() || (req->metallib_bytes && req->metallib_size > 0))) {
+            // When MTLB already matched target_fn to a single-entry per-function bitcode slice,
+            // allow the sole entry point even if the internal LLVM symbol was mangled/renamed.
             entry = &mod.entries[0];
         }
         if (!entry) {
-            out_shader->error_detail_utf8 = dup_string("AIR entry metadata (!air.vertex/fragment/kernel) not found for: " + target_fn);
+            std::string diag = "AIR entry metadata (!air.vertex/fragment/kernel) not found for: " + target_fn +
+                               " (entries=" + std::to_string(mod.entries.size()) +
+                               " funcs=" + std::to_string(mod.functions.size()) +
+                               " md=" + std::to_string(mod.metadata.size()) +
+                               " named=" + std::to_string(mod.named_metadata.size()) + ")";
+            out_shader->error_detail_utf8 = dup_string(diag);
             return NM_AIR_ERR_FUNCTION_NOT_FOUND;
         }
         if (entry->stage != nm::air::AirStage::Vertex &&

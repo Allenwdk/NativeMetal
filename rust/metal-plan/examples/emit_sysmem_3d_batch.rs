@@ -116,6 +116,7 @@ fn main() {
         render_mode: RenderMode::Sysmem,
         stencil_clear_value: 0,
         stencil_flags: 0,
+        separate_stencil_attachment: None,
     }, true).unwrap();
     plan.bind_render_pipeline(RenderPipelineState {
         vs_shader: vs,

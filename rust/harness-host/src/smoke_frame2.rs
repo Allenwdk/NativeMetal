@@ -1047,6 +1047,7 @@ pub fn build_frame2_batch(
         render_mode,
         stencil_clear_value: 0,
         stencil_flags,
+        separate_stencil_attachment: None,
     };
     plan.begin_render_pass_with_desc(rp, false)
         .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;

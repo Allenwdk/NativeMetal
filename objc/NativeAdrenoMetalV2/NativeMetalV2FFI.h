@@ -689,6 +689,11 @@ int32_t nm_v2_batch_begin_render_pass_mrt_ex(NmV2CommandBatch *batch, const NmV2
                                              const NmV2RenderAttachmentDesc *resolves_8,
                                              uint32_t resolve_mask,
                                              uint32_t render_array_length);
+int32_t nm_v2_batch_begin_render_pass_mrt_ex2(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+                                              const NmV2RenderAttachmentDesc *resolves_8,
+                                              uint32_t resolve_mask,
+                                              uint32_t render_array_length,
+                                              const NmV2RenderAttachmentDesc *separate_stencil);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
                                                    const NmV2RenderPipelineDesc *desc,
                                                    const NmV2RenderPipelineMrtExt *mrt_ext,

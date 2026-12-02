@@ -636,7 +636,8 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
 NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                                const NmRenderPassAttachmentDesc *resolve_colors,
                                                uint32_t resolve_mask,
-                                               bool raster_order_feedback) {
+                                               bool raster_order_feedback,
+                                               const NmRenderPassAttachmentDesc *separate_stencil) {
     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
@@ -769,9 +770,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
     bool ds_has_stencil = false;
     bool ds_is_s8_only = false;
+    bool ds_has_sep_stencil = false;
     uint32_t ds_s_load = NM_LOAD_ACTION_DONT_CARE;
     uint32_t ds_s_store = NM_STORE_ACTION_DONT_CARE;
     uint64_t ds_stencil_va = 0ULL;
+    uint32_t ds_stencil_arr_pitch = 0u;
+    uint32_t ds_stencil_w = pl.render_width;
+    uint32_t ds_stencil_h = pl.render_height;
     NmA740Tiled63Layout ds_stencil_tiled{};
     if (pl.has_depth_stencil) {
         const auto &ds = pl.depth_stencil;
@@ -783,15 +788,25 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (ds.width == 0 || ds.height == 0) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
+        const bool want_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+        if (want_sep_stencil && !separate_stencil) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        ds_has_sep_stencil = want_sep_stencil && (separate_stencil != nullptr);
         ds_is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
-        ds_has_stencil = ds_is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        if (ds_has_sep_stencil && ds_is_s8_only) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        const bool ds_fmt_has_stencil = ds_is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        ds_has_stencil = ds_has_sep_stencil || ds_fmt_has_stencil;
         if (ds_has_stencil) {
             extract_sysmem_stencil_actions(ds, ds_s_load, ds_s_store);
         }
         // Contract 7 (#228.1 & #228.2 + Stage B Run #8):
         // - Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW (Mesa fd6_layout.c:158,163;
         //   tu_cmd_buffer.cc:798; 1163/1163 TILE6_3 in golden captures).
-        // - Sysmem supports TILE6_3/UBWC4 D16/D32F and TILE6_3 STENCIL8 / DEPTH32_FLOAT_STENCIL8.
+        // - Sysmem supports TILE6_3/UBWC4 D16/D32F and TILE6_3 STENCIL8 / DEPTH32_FLOAT_STENCIL8,
+        //   plus separate TILE6_3 stencil paired with TILE6_3/UBWC4 depth.
         // - A2D clear cannot write dst.samples > 1.
         if (ds.layout == NM_LAYOUT_LINEAR ||
             (ds.pixel_format != NM_FMT_DEPTH32_FLOAT &&
@@ -800,7 +815,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
              ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
-        if (ds_has_stencil && ds.layout == NM_LAYOUT_UBWC_4) {
+        if (ds_fmt_has_stencil && ds.layout == NM_LAYOUT_UBWC_4) {
             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         const bool depth_clears = !ds_is_s8_only && (ds.load_action == NM_LOAD_ACTION_CLEAR);
@@ -825,21 +840,67 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             if (tst != NM_EMIT_OK) {
                 return tst;
             }
-            if (ds_is_s8_only) {
-                ds_stencil_va = ds.va;
-                ds_stencil_tiled = ds_tiled;
-            } else if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            if (!ds_has_sep_stencil) {
+                if (ds_is_s8_only) {
+                    ds_stencil_va = ds.va;
+                    ds_stencil_tiled = ds_tiled;
+                    ds_stencil_arr_pitch = ds_tiled.layer_size;
+                    ds_stencil_w = ds.width ? ds.width : pl.render_width;
+                    ds_stencil_h = ds.height ? ds.height : pl.render_height;
+                } else if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                    uint64_t st_off = 0ULL;
+                    NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
+                        ds.width, ds.height, ds.stride_bytes, samples, &st_off, &ds_stencil_tiled);
+                    if (sst != NM_EMIT_OK) {
+                        return sst;
+                    }
+                    if (ds.size_bytes < st_off + ds_stencil_tiled.layer_size) {
+                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                    }
+                    ds_stencil_va = ds.va + st_off;
+                    ds_stencil_arr_pitch = ds_tiled.layer_size;
+                    ds_stencil_w = ds.width ? ds.width : pl.render_width;
+                    ds_stencil_h = ds.height ? ds.height : pl.render_height;
+                }
+            }
+        }
+        if (ds_has_sep_stencil) {
+            const auto &satt = *separate_stencil;
+            if (satt.width == 0 || satt.height == 0) {
+                return NM_EMIT_ERR_INVALID_ARGUMENT;
+            }
+            if ((satt.pixel_format != NM_FMT_STENCIL8 &&
+                 satt.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
+                satt.layout != NM_LAYOUT_TILED_6_3) {
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+            }
+            NmA740Tiled63Layout satt_tiled{};
+            NmEmitStatus stst = nm_a740_validate_tiled63_surface(
+                satt.va, satt.size_bytes, 1u /* check_size */,
+                satt.width, satt.height, satt.stride_bytes,
+                satt.pixel_format, samples, 1u, &satt_tiled);
+            if (stst != NM_EMIT_OK) {
+                return stst;
+            }
+            if (satt.pixel_format == NM_FMT_STENCIL8) {
+                ds_stencil_va = satt.va;
+                ds_stencil_tiled = satt_tiled;
+                ds_stencil_arr_pitch = satt_tiled.layer_size;
+            } else {
                 uint64_t st_off = 0ULL;
                 NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
-                    ds.width, ds.height, ds.stride_bytes, samples, &st_off, &ds_stencil_tiled);
+                    satt.width, satt.height, satt.stride_bytes, samples, &st_off, &ds_stencil_tiled);
                 if (sst != NM_EMIT_OK) {
                     return sst;
                 }
-                if (ds.size_bytes < st_off + ds_stencil_tiled.layer_size) {
+                if (satt.size_bytes < st_off + ds_stencil_tiled.layer_size) {
                     return NM_EMIT_ERR_BOUNDS_OVERFLOW;
                 }
-                ds_stencil_va = ds.va + st_off;
+                ds_stencil_va = satt.va + st_off;
+                ds_stencil_arr_pitch = satt_tiled.layer_size;
             }
+            ds_stencil_w = satt.width ? satt.width : pl.render_width;
+            ds_stencil_h = satt.height ? satt.height : pl.render_height;
         }
     }
 
@@ -1042,9 +1103,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     }
     if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
         // Mesa tu_clear_blit.cc:186,400,5384: Sysmem S8 clear uses A2D FMT6_8_UINT / R2D_INT8 / TILE6_3.
-        const auto &ds = pl.depth_stencil;
-        const uint32_t d_w = ds.width ? ds.width : pl.render_width;
-        const uint32_t d_h = ds.height ? ds.height : pl.render_height;
+        const uint32_t d_w = ds_stencil_w ? ds_stencil_w : pl.render_width;
+        const uint32_t d_h = ds_stencil_h ? ds_stencil_h : pl.render_height;
         emitted_clear = true;
         emitted_ds_clear = true;
 
@@ -1364,8 +1424,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     if (pl.has_depth_stencil && ds_has_stencil) {
         // Mesa tu_cmd_buffer.cc:832-841: separate TILE6_3 stencil plane in SYSMEM.
         // ubwc_a740.cpp:404-418 interleaves multi-slice D32S8 as [D0 S0][D1 S1], so D32S8 slice-to-slice
-        // stencil stride equals `ds_tiled.layer_size`, while standalone S8 uses `ds_stencil_tiled.layer_size`.
-        const uint32_t st_arr = ds_is_s8_only ? ds_stencil_tiled.layer_size : ds_tiled.layer_size;
+        // stencil stride equals `ds_tiled.layer_size`, while standalone S8 / separate stencil uses `ds_stencil_arr_pitch`.
+        const uint32_t st_arr = ds_stencil_arr_pitch;
         const auto st_info = RB_STENCIL_BUFFER_INFO(
             A7XX, .separate_stencil = true, .tilemode = TILE6_3);
         const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(

@@ -442,6 +442,7 @@ pub fn build_box_tri_batch(
         render_mode,
         stencil_clear_value: 0,
         stencil_flags: 0,
+        separate_stencil_attachment: None,
     };
     plan.begin_render_pass_with_desc(rp, false)
         .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
@@ -525,6 +526,7 @@ pub fn build_gmem_probe_batch(
         render_mode: RenderMode::Gmem,
         stencil_clear_value: 0,
         stencil_flags: 0,
+        separate_stencil_attachment: None,
     };
     plan.begin_render_pass_with_desc(rp, false)
         .map_err(|e| format!("begin_render_pass_with_desc: {e:?}"))?;
