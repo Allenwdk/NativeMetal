@@ -9271,6 +9271,109 @@ void test_gmem_clear_color_srgb_r8_rg8_and_nan() {
     assert(((dw0 >> 16u) & 0xFFu) == 0u);
 }
 
+static void test_mobile_etc2_and_astc_descriptors_and_blits() {
+    // 1. ASTC 6x6 LDR linear mip layout and TPL1 descriptor packing
+    NmA740LinearMipLayout ml{};
+    assert(nm_a740_compute_linear_mip_layout(256, 256, NM_FMT_ASTC_6X6_LDR, 3, 1, &ml) == NM_EMIT_OK);
+    assert(ml.level_pitch[0] == 704u);
+    assert(ml.level_pitch[1] == 384u);
+    assert(ml.level_pitch[2] == 192u);
+    assert(ml.cpp == 16u);
+
+    {
+        NmA740TextureDescParams td{};
+        td.gpu_va = 0x0000000140000000ULL;
+        td.width = 256;
+        td.height = 256;
+        td.depth_or_layers = 1;
+        td.mip_levels = 3;
+        td.stride_bytes = ml.level_pitch[0];
+        td.pixel_format = NM_FMT_ASTC_6X6_SRGB;
+        td.tex_type = NM_A740_TEX_2D;
+        td.sample_count = 1;
+        td.layout = NM_LAYOUT_LINEAR;
+        uint32_t dw[16]{};
+        assert(nm_a740_pack_texture_descriptor(&td, dw) == NM_EMIT_OK);
+        assert(((dw[0] >> 22) & 0xFFu) == FMT6_ASTC_6x6);
+        assert((dw[0] & A6XX_TEX_MEMOBJ_0_SRGB) != 0u);
+        assert(((dw[0] >> 13) & 0x7u) == A6XX_TEX_W);
+    }
+
+    // 2. ETC2 RGB8 non-alpha format sets SWIZ_W = ONE and FMT6_ETC2_RGB8
+    {
+        NmA740LinearMipLayout etc_ml{};
+        assert(nm_a740_compute_linear_mip_layout(128, 128, NM_FMT_ETC2_RGB8, 1, 1, &etc_ml) == NM_EMIT_OK);
+        assert(etc_ml.level_pitch[0] == 256u);
+        assert(etc_ml.cpp == 8u);
+        NmA740TextureDescParams td{};
+        td.gpu_va = 0x0000000140100000ULL;
+        td.width = 128;
+        td.height = 128;
+        td.depth_or_layers = 1;
+        td.mip_levels = 1;
+        td.stride_bytes = etc_ml.level_pitch[0];
+        td.pixel_format = NM_FMT_ETC2_RGB8;
+        td.tex_type = NM_A740_TEX_2D;
+        td.sample_count = 1;
+        td.layout = NM_LAYOUT_LINEAR;
+        uint32_t dw[16]{};
+        assert(nm_a740_pack_texture_descriptor(&td, dw) == NM_EMIT_OK);
+        assert(((dw[0] >> 22) & 0xFFu) == FMT6_ETC2_RGB8);
+        assert((dw[0] & A6XX_TEX_MEMOBJ_0_SRGB) == 0u);
+        assert(((dw[0] >> 13) & 0x7u) == A6XX_TEX_ONE);
+    }
+
+    // 3. Buffer-to-texture raw block blit for ASTC 6x6 (block-aligned passes, unaligned rejected)
+    {
+        auto run_astc_b2t = [](uint32_t ox, uint32_t oy) -> NmEmitStatus {
+            const uint64_t as_gen = 99u;
+            std::vector<NmResourceDescriptor> ress = {
+                make_res(1, NM_RES_BUFFER, 0x0000000150000000ULL, 65536u, as_gen),
+                make_res(2, NM_RES_TEXTURE_2D, 0x0000000150100000ULL, 65536u, as_gen),
+            };
+            ress[1].layout = NM_LAYOUT_LINEAR;
+            ress[1].pixel_format = NM_FMT_ASTC_6X6_LDR;
+            ress[1].width = 24u;
+            ress[1].height = 24u;
+            ress[1].stride_bytes = 64u;
+
+            NmBufferTextureCopyPayload pl{};
+            pl.buf_va = ress[0].gpu_addr.va;
+            pl.buf_bytes_per_row = 64u;
+            pl.tex_va = ress[1].gpu_addr.va;
+            pl.tex_width = 24u;
+            pl.tex_height = 24u;
+            pl.tex_bytes_per_row = 64u;
+            pl.pixel_format = NM_FMT_ASTC_6X6_LDR;
+            pl.tex_layout = NM_LAYOUT_LINEAR;
+            pl.origin_x = ox;
+            pl.origin_y = oy;
+            pl.copy_width = 12u;
+            pl.copy_height = 12u;
+
+            std::vector<uint8_t> payload(sizeof(pl));
+            std::memcpy(payload.data(), &pl, sizeof(pl));
+
+            NmCommandRecord cmd{};
+            cmd.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+            cmd.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            cmd.payload_offset = 0u;
+            cmd.payload_bytes = sizeof(pl);
+
+            auto batch = build_batch(as_gen, {cmd}, ress, {}, {}, payload);
+            NmPm4SegmentedResult out{};
+            NmPm4EmitConfig cfg{32768, 256, 1024, 128};
+            const NmEmitStatus st = nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &out);
+            if (st == NM_EMIT_OK) {
+                nm_pm4_a740_result_free(&out);
+            }
+            return st;
+        };
+        assert(run_astc_b2t(6u, 6u) == NM_EMIT_OK);
+        assert(run_astc_b2t(4u, 0u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
@@ -9319,6 +9422,7 @@ int main(int argc, char **argv) {
     test_gmem_clear_color_srgb_r8_rg8_and_nan();
     const char *rd_sds = (argc >= 12) ? argv[11] : nullptr;
     test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(rd_sds);
+    test_mobile_etc2_and_astc_descriptors_and_blits();
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }

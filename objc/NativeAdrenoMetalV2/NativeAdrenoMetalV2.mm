@@ -9347,7 +9347,9 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     }
     if (!isX32Stencil8View && !isD32PlaneView &&
         (nm_v2_block_size_bytes(viewFmt) != nm_v2_block_size_bytes(parentFmt) ||
-         nm_v2_is_bc_format(viewFmt) != nm_v2_is_bc_format(parentFmt))) {
+         nm_v2_is_bc_format(viewFmt) != nm_v2_is_bc_format(parentFmt) ||
+         nm_v2_block_width(viewFmt) != nm_v2_block_width(parentFmt) ||
+         nm_v2_block_height(viewFmt) != nm_v2_block_height(parentFmt))) {
         nm_v2_oslog_err("newTextureView:%lu -> nil (bpp_mismatch view=%u parent=%u)",
                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt);
         nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (bpp_mismatch view=%u parent=%u)",
@@ -17330,6 +17332,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint32_t bw = nm_v2_block_width(sFmtFast);
         const uint32_t bh = nm_v2_block_height(sFmtFast);
         if (srcOk && dstOk && bpp > 0 && bpp == nm_v2_block_size_bytes(dFmtFast) &&
+            bw == nm_v2_block_width(dFmtFast) && bh == nm_v2_block_height(dFmtFast) &&
             srcOff < s->_res.size_bytes && dstOff < d->_res.size_bytes) {
             const uint64_t copyBx = ((uint64_t)sourceSize.width + bw - 1u) / bw;
             const uint64_t copyBy = ((uint64_t)sourceSize.height + bh - 1u) / bh;
@@ -17417,7 +17420,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const uint32_t bh = nm_v2_block_height(sFmt);
     const uint32_t bpp = nm_v2_block_size_bytes(sFmt);
     if (bpp == 0 || bpp != nm_v2_block_size_bytes(dFmt) ||
-        nm_v2_is_bc_format(sFmt) != nm_v2_is_bc_format(dFmt)) {
+        nm_v2_is_bc_format(sFmt) != nm_v2_is_bc_format(dFmt) ||
+        bw != nm_v2_block_width(dFmt) || bh != nm_v2_block_height(dFmt)) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
         }
@@ -17426,7 +17430,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     if ((bw > 1u && ((sourceOrigin.x % bw) != 0u || (destinationOrigin.x % bw) != 0u)) ||
         (bh > 1u && ((sourceOrigin.y % bh) != 0u || (destinationOrigin.y % bh) != 0u))) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture compressed origin must be block aligned");
         }
         return;
     }
@@ -17650,7 +17654,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     if ((bw > 1u && (destinationOrigin.x % bw) != 0u) || (bh > 1u && (destinationOrigin.y % bh) != 0u)) {
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: compressed destination origin must be block aligned");
         }
         return;
     }
@@ -22559,7 +22563,25 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-    return (featureSet >= 10000 && featureSet <= 10005);
+    // MTLFeatureSet_iOS_GPUFamily1_v1 (0) through iOS_GPUFamily5_v1 (16) map directly to
+    // MTLGPUFamilyApple1..Apple5 so iOS/Unity/game runtimes see the unified-memory mobile GPU family.
+    static const uint8_t kIosFamilies[] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
+    if (featureSet < sizeof(kIosFamilies)) {
+        return [self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + kIosFamilies[featureSet] - 1)];
+    }
+    if (featureSet == 10002) {
+        return [self readWriteTextureSupport] >= MTLReadWriteTextureTier2;
+    }
+    if (featureSet >= 10000 && featureSet <= 10004) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        return [self supportsFamily:MTLGPUFamilyMac1];
+#pragma clang diagnostic pop
+    }
+    if (featureSet == 10005) {
+        return [self supportsFamily:MTLGPUFamilyMac2];
+    }
+    return NO;
 }
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
     return [self supportsFeatureSet:featureSet];
@@ -22677,6 +22699,8 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)supportsProgrammableSamplePositions { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
@@ -22694,8 +22718,8 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsBCTextureCompression { return YES; }
 - (BOOL)isBCTextureCompressionSupported { return YES; }
-- (BOOL)supportsASTCTextureCompression { return NO; }
-- (BOOL)isASTCPixelFormatsSupported { return NO; }
+- (BOOL)supportsASTCTextureCompression { return YES; }
+- (BOOL)isASTCPixelFormatsSupported { return YES; }
 - (BOOL)supportsMeshShaders { return NO; }
 - (BOOL)supportsTileShaders { return NO; }
 - (BOOL)supportsImageBlocks { return NO; }
@@ -22896,6 +22920,9 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
+        case MTLGPUFamilyApple3:
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
         case MTLGPUFamilyCommon3:
@@ -22907,7 +22934,7 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
         case MTLGPUFamilyMetal3:
             return YES;
         default:
-            // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.
+            // Honest capability reporting: do NOT claim unsupported Apple4+ imageblock/tile shader families.
             return NO;
     }
 }
