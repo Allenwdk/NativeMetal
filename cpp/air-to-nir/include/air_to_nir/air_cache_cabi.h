@@ -44,6 +44,14 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
                                    const NmAirCacheKey *key,
                                    NmAirCompiledShader *out_shader);
 
+/* Read the air-v3 namespace of a kernel-mounted system cache. The mount,
+ * shards, and entry must be owned by root or the render-server cache owner. */
+NmAirCacheStatus nm_air_cache_load_system(const char *mount,
+                                          uint32_t owner,
+                                          uint32_t chip_id,
+                                          const NmAirCacheKey *key,
+                                          NmAirCompiledShader *out_shader);
+
 /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
  * via unique temp file + fsync + POSIX atomic rename (never leaves partial/torn cache files). */
 NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
