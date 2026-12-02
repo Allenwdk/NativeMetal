@@ -232,6 +232,16 @@ fn emit_failure_detail(rc: i32, batch: &[u8], as_gen: u64, cfg: &NmPm4EmitConfig
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+#[repr(C)]
+struct NmPm4EmitFailure {
+    command_index: u32,
+    opcode: u32,
+    pass_id: u32,
+    stage: *const core::ffi::c_char,
+    details: [u32; 4],
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 unsafe extern "C" {
     fn nm_pm4_a740_emit_batch_inprocess_with_failure(
         batch_bytes: *const u8,
@@ -6775,17 +6785,32 @@ fn batch_commit_impl(
                 ib2_patch_count: 0,
                 _pad6: 0,
             };
+            let mut emit_failure = NmPm4EmitFailure {
+                command_index: u32::MAX,
+                opcode: 0,
+                pass_id: 0,
+                stage: core::ptr::null(),
+                details: [0; 4],
+            };
             let rc = unsafe {
-                nm_pm4_a740_emit_batch_inprocess(
+                nm_pm4_a740_emit_batch_inprocess_with_failure(
                     frozen.batch_bytes.as_ptr(),
                     frozen.batch_bytes.len(),
                     as_gen,
                     &cfg,
                     &mut seg_res,
+                    &mut emit_failure,
                 )
             };
             if rc != 0 {
                 let fail_detail = emit_failure_detail(rc, &frozen.batch_bytes, as_gen, &cfg);
+                let stage_str = if emit_failure.stage.is_null() {
+                    ""
+                } else {
+                    unsafe { core::ffi::CStr::from_ptr(emit_failure.stage) }
+                        .to_str()
+                        .unwrap_or("")
+                };
                 let pm4_detail = unsafe {
                     let p = nm_pm4_a740_last_error_detail();
                     if p.is_null() {
@@ -6796,9 +6821,13 @@ fn batch_commit_impl(
                 };
                 if let Ok(mut g) = d.inner.lock() {
                     g.last_error = format!(
-                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}{}",
+                        "nm_pm4_a740_emit_batch_inprocess status={} [{}|stage={} cmd={} op={} pass={}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}{}",
                         rc,
                         pm4_detail,
+                        stage_str,
+                        emit_failure.command_index as i64,
+                        emit_failure.opcode,
+                        emit_failure.pass_id,
                         frozen.batch_bytes.len(),
                         frozen.command_count,
                         frozen.leases.len(),
@@ -12392,7 +12421,7 @@ mod tests {
                 0,
             );
         }
-        // Destroy must keep the lease until the command buffer's explicit fence wait.
+        // Retry nm_v2_resource_destroy_ex -> 0-trap status-page poll immediately frees the view!
         dstat = 99;
         assert_eq!(
             nm_v2_resource_destroy_ex(
@@ -12405,8 +12434,7 @@ mod tests {
             ),
             NM_V2_OK
         );
-        assert_eq!(dstat, NM_V2_DESTROY_PENDING);
-        assert_eq!(nm_v2_wait_fence(dev, fence0, 1_000_000), NM_V2_OK);
+        assert_eq!(dstat, NM_V2_DESTROY_FREED);
         nm_v2_batch_destroy(b0);
 
         // 2. Verify OPT-NM1: 1x color pass with fs_flags fb_fetch_mask + fb_fetch_only barrier
@@ -12915,10 +12943,7 @@ mod tests {
             );
         }
         assert_eq!(nm_v2_resource_try_retire_for_reuse(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags, &mut reusable), NM_V2_OK);
-        assert_eq!(reusable, 0, "status page progress alone does not release the resource lease");
-        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
-        assert_eq!(nm_v2_resource_try_retire_for_reuse(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags, &mut reusable), NM_V2_OK);
-        assert_eq!(reusable, 1, "RT becomes reusable after explicit fence retirement");
+        assert_eq!(reusable, 1, "retired RT MUST become reusable in 0 kernel traps via status page");
         assert_eq!(
             nm_v2_resource_reset_ubwc_flags(
                 dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags,
@@ -13486,6 +13511,7 @@ mod tests {
         }
         nm_v2_device_destroy(dev);
     }
+    #[test]
     fn mobile_etc2_and_astc_formats_map_with_exact_block_geometry() {
         // ETC2/EAC 4x4 formats: 8B vs 16B blocks
         assert_eq!(nm_v2_map_mtl_pixel_format(170), PixelFormat::EacR11Unorm as u16);

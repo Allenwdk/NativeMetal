@@ -1741,7 +1741,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const char *e = getenv("NATIVE_METAL_PREFER_GMEM_1X");
                             return e && e[0] != '\0' && e[0] != '0';
                         }();
-                        if (!sPreferGmemTiled1xEarly &&
+                        if (limits.chip_id == NM_ADRENO750_CHIP_ID && !sPreferGmemTiled1xEarly &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !raster_order_feedback &&
                             can_fallback_to_sysmem(rp)) {
@@ -2876,11 +2876,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
                             }
                         }
-                        // Pre-VSC Adreno 750 policy: without HW VSC tile-visibility culling, 1x non-MSAA
-                        // non-FB-fetch passes whose active attachments are all persistent TILE6_3 DDR
-                        // surfaces (typical 3D game G-buffer / shadow / lighting passes) run faster in
-                        // SYSMEM (3 MiB full SYSMEM CCU, zero N-tile VS replay, zero CCU mode switches),
-                        // while Linear IOSurface / UBWC / MSAA / FB-fetch / transient passes keep GMEM.
+                        // Pre-VSC Adreno 750 / Adreno 732 hybrid policy:
+                        // - Without HW VSC tile-visibility culling, 1x non-MSAA non-FB-fetch passes whose
+                        //   active attachments are all persistent TILE6_3 DDR surfaces (typical 3D game
+                        //   G-buffer / shadow / lighting passes) run faster in SYSMEM (zero N-tile VS
+                        //   replay, hardware Sysmem LRZ, zero CCU mode switches).
+                        // - On Adreno 732 (1.5 MiB GMEM, 2x more tiles than A740/A750), also route
+                        //   unclipped multi-tile 3D passes (>= 16 draws or depth/stencil-bearing) to
+                        //   SYSMEM + LRZ, while keeping #62 scissor-clipped UI dirty-rect passes,
+                        //   1-tile UBWC/Linear passes, GMEM pass fusion, MSAA, and FB-fetch in GMEM.
                         static const bool sPreferGmemTiled1x = []() {
                             const char *e = getenv("NATIVE_METAL_PREFER_GMEM_1X");
                             return e && e[0] != '\0' && e[0] != '0';
@@ -2889,8 +2893,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const char *e = getenv("NATIVE_METAL_GMEM_MAX_TILES_NO_VSC");
                             return (e && e[0] != '\0') ? static_cast<uint32_t>(strtoul(e, nullptr, 10)) : 0u;
                         }();
+                        const bool is_a750 = (limits.chip_id == NM_ADRENO750_CHIP_ID);
+                        const bool is_a732 = (limits.chip_id == NM_ADRENO732_CHIP_ID);
                         bool all_persistent_tiled63_1x = false;
-                        if (!sPreferGmemTiled1x &&
+                        if ((is_a750 || is_a732) && !sPreferGmemTiled1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass) {
                             bool any_att = false;
@@ -2917,10 +2923,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                             all_persistent_tiled63_1x = any_att && ok;
                         }
+                        const uint32_t eff_gmem_tiles =
+                            scissor_clip.active ? scissor_clip.tiles : plan.total_tiles;
+                        const bool a732_3d_multitile_demote =
+                            is_a732 && !sPreferGmemTiled1x &&
+                            (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                            !is_fb_fetch_pass &&
+                            !scissor_clip.active &&
+                            (eff_gmem_tiles > 1u) &&
+                            (pass_draw_count >= 16u || rp.has_depth_stencil);
                         const bool high_tile_pre_vsc_demote =
                             all_persistent_tiled63_1x ||
-                            ((sGmemMaxTilesNoVsc > 0u) &&
-                             (plan.total_tiles > sGmemMaxTilesNoVsc) &&
+                            a732_3d_multitile_demote ||
+                            ((is_a750 || is_a732) && (sGmemMaxTilesNoVsc > 0u) &&
+                             (eff_gmem_tiles > sGmemMaxTilesNoVsc) &&
                              (pass_draw_count >= 16u));
                         const uint64_t hoisted_fence_dw =
                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +

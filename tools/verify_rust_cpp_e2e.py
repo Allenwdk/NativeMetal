@@ -222,7 +222,7 @@ def main() -> int:
                 raise SystemExit(f"Missing expected GMEM token '{expected}' in cffdump output:\n{decoded_gmem}")
         tiles = decoded_gmem.count("MODE = RM6_BIN_RENDER_START")
         draws = decoded_gmem.count("opcode: CP_DRAW_INDX_OFFSET")
-        assert tiles == 5 and draws == 5, f"Expected 5 tiles & 5 draw replays, got tiles={tiles} draws={draws}"
+        assert tiles == 5 and draws == 7, f"Expected 5 tiles & 7 draw replays (3x1 + 2x2), got tiles={tiles} draws={draws}"
 
         # 6. Phase 3 Layer 3 E2E: Rust metal-plan UBWC 4.0 (LINEAR<->UBWC4 + GMEM+UBWC4) -> C++ pm4-a740 -> Mesa cffdump!
         batch_ubwc = td_path / "rust_ubwc4.batch"

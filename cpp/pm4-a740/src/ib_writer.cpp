@@ -1254,7 +1254,7 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
         return NM_EMIT_ERR_UNSPLITTABLE_PASS;
     }
     if (segment_open_) {
-        NmEmitStatus st = close_current_segment(true);
+        NmEmitStatus st = close_current_segment(false);
         if (st != NM_EMIT_OK) return st;
     }
     out = std::move(batch_);
