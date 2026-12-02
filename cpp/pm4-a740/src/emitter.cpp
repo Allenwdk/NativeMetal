@@ -2641,8 +2641,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 cs.full_regs = static_cast<uint32_t>(cmd.inline_args[2]);
                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
+                // SP_CS_CNTL_0 has seven branchstack bits. IR3's Gen7
+                // maximum is 64, which can be emitted for nested branches.
                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
-                    cs.half_regs > 63u || cs.branchstack > 63u) {
+                    cs.half_regs > 63u || cs.branchstack > 64u) {
                     if (failure) {
                         failure->stage = "compute constlen/full/half/branchstack";
                         failure->details[0] = cs.constlen_vec4s;
