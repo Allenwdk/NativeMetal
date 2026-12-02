@@ -4972,6 +4972,17 @@ private:
             out.ssa = nir_ffract(&b_, a0());
             return true;
         }
+        if (starts_with(op, "air.sincos.")) {
+            if (args.size() != 2 || !a0() || !args[1].is_ptr) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " requires a value and a cosine output pointer");
+            }
+            AirVal cosine;
+            cosine.type_id = inst.type_id;
+            cosine.ssa = nir_fcos(&b_, a0());
+            if (!lower_store(args[1].ptr, cosine, 0)) return false;
+            out.ssa = nir_fsin(&b_, a0());
+            return true;
+        }
         if ((starts_with(op, "air.sin.") || starts_with(op, "llvm.sin.")) && a0()) {
             out.ssa = nir_fsin(&b_, a0());
             return true;

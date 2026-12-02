@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/descriptors_a740.h"
+#include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
@@ -533,8 +534,11 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
-                                            int verify_checksum, SegmentedBatch &out) {
+                                            int verify_checksum, SegmentedBatch &out,
+                                            NmPm4EmitFailure *failure = nullptr) {
     emit_fail_reset();
+    if (failure) *failure = {UINT32_MAX, 0, 0, "batch validation"};
+    if (!nm_adreno_gmem_color_ccu_offset(limits.chip_id)) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
                                                      verify_checksum);
     if (st != NM_EMIT_OK) {
@@ -1464,6 +1468,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         g_pm4_last_ci = ci;
         g_pm4_last_op = cmd.opcode;
         g_pm4_last_tag = "cmd";
+        if (failure) *failure = {ci, cmd.opcode, cmd.pass_id, "command emission"};
         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
@@ -1487,6 +1492,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_BEGIN_PASS: {
+                if (failure) failure->stage = "render pass setup or replay";
                 const uint32_t pass_id = static_cast<uint32_t>(cmd.inline_args[0]);
                 const bool unsplittable = (cmd.inline_args[1] != 0) ||
                                           ((cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
@@ -1503,6 +1509,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     g_pm4_last_rp = rp;
                     g_pm4_has_rp = true;
                     g_pm4_last_tag = "begin_pass";
+                    if (failure) {
+                        failure->details[0] = rp.render_width;
+                        failure->details[1] = rp.render_height;
+                        failure->details[2] = rp.sample_count;
+                        failure->details[3] = rp.color_count;
+                    }
                     if (rp.color_count > 8u) {
                         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                     }
@@ -1531,10 +1543,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         for (uint32_t i = 0; i < r.color_count; ++i) {
                             const auto &att = r.colors[i];
                             if (att.pixel_format == NM_FMT_NONE) continue;
-                            // Contract 7 (#228.1): A2D cannot clear dst.samples > 1 in Sysmem.
-                            if (eff_samples > 1u && att.load_action == NM_LOAD_ACTION_CLEAR) {
-                                return false;
-                            }
+                            // The Sysmem path below uses its GMEM clear prepass for MSAA.
+                            // A fallback still requires backed attachments to store the clear.
                             if (att.va == 0 || (att.va & 0x3Fu) != 0 ||
                                 att.stride_bytes == 0 || (att.stride_bytes & 0x3Fu) != 0) {
                                 return false;
@@ -1552,14 +1562,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                  ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
                                 ds.layout == NM_LAYOUT_LINEAR ||
                                 (has_stencil && ds.layout == NM_LAYOUT_UBWC_4)) {
-                                return false;
-                            }
-                            const uint32_t s_load = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
-                                ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
-                                : ds.load_action;
-                            const bool depth_clears = !is_s8_only && (ds.load_action == NM_LOAD_ACTION_CLEAR);
-                            const bool stencil_clears = has_stencil && (s_load == NM_LOAD_ACTION_CLEAR);
-                            if (eff_samples > 1u && (depth_clears || stencil_clears)) {
                                 return false;
                             }
                             if (ds.va == 0 || (ds.va & 0x3Fu) != 0 ||
@@ -1581,6 +1583,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
+                        if (failure) failure->stage = "GMEM tile plan";
                         st = nm_a740_plan_gmem_tiles_mrt_for_chip(
                             limits.chip_id, &rp, resolve_colors, resolve_mask, &plan);
                         if (st == NM_EMIT_ERR_UNSUPPORTED_FEATURE && can_fallback_to_sysmem(rp)) {
@@ -2782,12 +2785,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
+                                if (failure) failure->stage = has_general_midpass_barrier
+                                    ? "GMEM general barrier without Sysmem backing"
+                                    : "GMEM framebuffer fetch descriptors";
                                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
                         } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, cur_end_ci)) {
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
+                                if (failure) failure->stage = "GMEM multi-tile side effects";
                                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
                         } else if (gmem_budget.combined_words + 72ULL + hoisted_fence_dw > UINT32_MAX ||
@@ -2876,6 +2883,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (rp.has_depth_stencil) {
                                 invalidate_lrz_va(rp.depth_stencil.va);
                             }
+                            if (failure) failure->stage = "GMEM render pass replay";
                             st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active);
                             if (st != NM_EMIT_OK) return st;
                             gmem_ccu_active = true;
@@ -3051,6 +3059,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                         if (need_msaa_gmem_clear_prepass) {
                             g_pm4_last_tag = "clear_prepass_plan";
+                            if (failure) failure->stage = "Sysmem MSAA clear prepass";
                             st = nm_a740_plan_gmem_tiles_mrt_for_chip(
                                 limits.chip_id, &clear_prepass_rp, nullptr, 0u, &clear_prepass_plan);
                             if (st != NM_EMIT_OK) {
@@ -3103,12 +3112,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
                             if (rp.reserved > 1u && (sys_fb_mask != 0u || sys_has_fb_fetch_barrier)) {
                                 g_pm4_last_tag = "sys_fb_layered";
+                                if (failure) failure->stage = "layered Sysmem framebuffer fetch";
                                 return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                             }
                             if (sys_fb_mask != 0u) {
                                 if (!pack_fb_fetch_descriptors(rp, nullptr, sys_fb_mask,
                                                                sys_fb_desc_words, sys_fb_tex_count)) {
                                     g_pm4_last_tag = "sys_fb_pack";
+                                    if (failure) failure->stage = "Sysmem framebuffer fetch descriptors";
                                     return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                                 }
                                 sys_fb_raster_order = true;
@@ -3208,6 +3219,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                     }
+                    if (failure) failure->stage = "SYSMEM render pass attachments";
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask, sys_fb_raster_order);
                     if (st != NM_EMIT_OK) return st;
                     // Adreno 750/A7XX Sysmem Hardware LRZ (intra-pass CLEAR + cross-pass LOAD persistence
@@ -3444,6 +3456,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
 
             case NM_CMD_BIND_COMPUTE_PIPELINE: {
+                if (failure) failure->stage = "compute shader binding";
                 if (cmd.resource_count < 1) return NM_EMIT_ERR_INVALID_ARGUMENT;
                 const uint64_t shader_va = cmd.inline_args[0];
                 if (shader_va == 0 || (shader_va & 0x1Fu) != 0) {
@@ -3459,6 +3472,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
                     cs.half_regs > 63u || cs.branchstack > 63u) {
+                    if (failure) {
+                        failure->stage = "compute constlen/full/half/branchstack";
+                        failure->details[0] = cs.constlen_vec4s;
+                        failure->details[1] = cs.full_regs;
+                        failure->details[2] = cs.half_regs;
+                        failure->details[3] = cs.branchstack;
+                    }
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 cs.shader_token = shader_desc.token;
@@ -3484,6 +3504,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     //   0..2048 B -> 1 (2 KiB), ..., 31745..32768 B -> 31 (32 KiB).
                     // Never exceeds 31, preventing bit-5 CONSTANTRAMMODE corruption (#179.5).
                     if (refl.shared_size_bytes > 32768u) {
+                        if (failure) failure->stage = "compute shared memory";
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
                     }
                     cs.shared_size_blocks = (refl.shared_size_bytes <= 2048u)
@@ -3511,6 +3532,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cs.nuav = (refl.ntex_nsamp_nuav >> 16) & 0xFFu;
                     // SP_CS_CONFIG bitfields: ntex [16:9] (0..255), nsamp [21:17] (0..31), nuav [28:22] (0..127).
                     if (cs.nsamp > 31u || cs.nuav > 127u) {
+                        if (failure) failure->stage = "compute descriptor counts";
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
                     }
                     cs.pvtmem_va = refl.pvtmem_va;
@@ -3525,12 +3547,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
                 writer.set_compute_state(cs);
+                if (failure) failure->stage = "compute pipeline state emission";
                 st = writer.emit_compute_pipeline_state(cs);
                 if (st != NM_EMIT_OK) return st;
                 break;
             }
 
             case NM_CMD_DISPATCH_COMPUTE: {
+                if (failure) failure->stage = "compute dispatch dimensions or state";
                 if (!writer.compute_state().valid) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
@@ -3580,6 +3604,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t worst_case =
                     36u + (const_vec4s > 0 ? (4u + const_dwords) : 0u) + (cs_instrlen_wa ? 8u : 0u);
 
+                if (failure) failure->stage = "compute dispatch packet emission";
                 st = writer.ensure_budget(worst_case, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_COMPUTE);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
@@ -5191,8 +5216,8 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
     }
     rd_out.clear();
 
-    // RD_CHIP_ID = 14 (uint64_t 0x43050a01)
-    const uint64_t chip_id = NM_ADRENO740_CHIP_ID;
+    // RD_CHIP_ID = 14.
+    const uint64_t chip_id = batch.chip_id;
     append_rd_section(rd_out, 14, &chip_id, sizeof(chip_id));
 
     // RD_CMD = 2 (ASCII tag)
@@ -5360,7 +5385,8 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                                   uint64_t expected_as_generation,
                                   const NmPm4EmitConfig *config,
                                   int verify_checksum,
-                                  NmPm4SegmentedResult *out_result) {
+                                  NmPm4SegmentedResult *out_result,
+                                  NmPm4EmitFailure *failure = nullptr) {
     if (!out_result) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -5390,7 +5416,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
 
         nm::pm4::SegmentedBatch batch;
         NmEmitStatus st = nm::pm4::emit_command_batch_opts(
-            batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
+            batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch, failure);
         if (st != NM_EMIT_OK) {
             if (g_pm4_has_rp) {
                 const auto &r = g_pm4_last_rp;
@@ -5470,6 +5496,13 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
 
 const char *nm_pm4_a740_last_error_detail(void) {
     return g_pm4_err_detail;
+}
+
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_failure(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, NmPm4SegmentedResult *out_result, NmPm4EmitFailure *failure) {
+    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, 0,
+                                out_result, failure);
 }
 
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result) {

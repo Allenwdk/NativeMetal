@@ -2,12 +2,15 @@
 """Compile and run NativeMetal C++ unit tests under ASan/UBSan and verify emitted PM4 with cffdump."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
+GOLDEN_CFFDUMP = Path(os.environ.get(
+    "NM_CFFDUMP", "/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump"
+))
 GOLDEN_IR3_DIR = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3")
 
 
