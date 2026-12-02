@@ -4775,17 +4775,24 @@ private:
             !args.empty() && args[0].ssa) {
             // Metal fragment derivatives use each invocation's row/column of the quad.
             // IR3 lowers the unqualified NIR intrinsics to coarse DSX/DSY instead.
+            // Adreno DSX/DSY/DSXPP/DSYPP operate in 32-bit float; passing 16-bit SSA
+            // values emits FULL=0 TYPE=TYPE_F16, which corrupts derivative output on
+            // A7xx hardware (matching Turnip's mediump_16bit_derivatives = false).
             nir_def *value = args[0].ssa;
+            const bool widen_f16 = value->bit_size == 16;
+            nir_def *deriv_src = widen_f16 ? nir_f2f32(&b_, value) : value;
             const bool fine = entry_.stage == AirStage::Fragment;
+            nir_def *deriv = nullptr;
             if (derivative_x) {
-                out.ssa = fine ? nir_ddx_fine(&b_, value) : nir_ddx(&b_, value);
+                deriv = fine ? nir_ddx_fine(&b_, deriv_src) : nir_ddx(&b_, deriv_src);
             } else if (derivative_y) {
-                out.ssa = fine ? nir_ddy_fine(&b_, value) : nir_ddy(&b_, value);
+                deriv = fine ? nir_ddy_fine(&b_, deriv_src) : nir_ddy(&b_, deriv_src);
             } else {
-                nir_def *dx = fine ? nir_ddx_fine(&b_, value) : nir_ddx(&b_, value);
-                nir_def *dy = fine ? nir_ddy_fine(&b_, value) : nir_ddy(&b_, value);
-                out.ssa = nir_fadd(&b_, nir_fabs(&b_, dx), nir_fabs(&b_, dy));
+                nir_def *dx = fine ? nir_ddx_fine(&b_, deriv_src) : nir_ddx(&b_, deriv_src);
+                nir_def *dy = fine ? nir_ddy_fine(&b_, deriv_src) : nir_ddy(&b_, deriv_src);
+                deriv = nir_fadd(&b_, nir_fabs(&b_, dx), nir_fabs(&b_, dy));
             }
+            out.ssa = widen_f16 ? nir_f2f16(&b_, deriv) : deriv;
             return true;
         }
 
