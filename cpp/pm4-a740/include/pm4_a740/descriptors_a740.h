@@ -32,6 +32,7 @@ extern "C" {
 
 #define NM_A740_SLOT_BUFFER_BASE         UINT32_C(0)
 #define NM_A740_SLOT_BUFFER_MAX          UINT32_C(31)
+#define NM_A740_SLOT_TEXTURE_PRESENCE    UINT32_C(31)
 #define NM_A740_SLOT_TEXTURE_BASE        UINT32_C(32)
 #define NM_A740_SLOT_TEXTURE_MAX         UINT32_C(128)
 #define NM_A740_SLOT_SAMPLER_BASE        UINT32_C(160)
@@ -149,6 +150,10 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
  * per Mesa tu_descriptor_set.cc:1170-1186, words 2..15 zeroed). */
 NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                          uint32_t out_dwords[16]);
+
+/* Pack the reserved descriptor and its 128-bit texture mask in one slot. */
+NmEmitStatus nm_a740_pack_texture_presence(uint64_t slot_va, uint64_t low, uint64_t high,
+                                           uint32_t out_dwords[16]);
 
 /* Compute exact A740 TILE6_LINEAR mipmap + array-layer layout (Mesa fd6_layout.c / fdl_pitch). */
 NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,

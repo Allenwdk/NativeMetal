@@ -3180,6 +3180,112 @@ pub extern "C" fn nm_v2_batch_bind_compute_pipeline_ex2(
     pvtmem_stack_offset: u32,
     pvtmem_per_wave: u32,
 ) -> i32 {
+    bind_compute_pipeline(batch, NmV2ComputePipelineBinding {
+        shader_id,
+        shader_offset,
+        pvt_id,
+        shader_gen,
+        shader_kind,
+        shader_flags,
+        pvt_gen,
+        pvt_kind,
+        pvt_flags,
+        constlen_vec4s,
+        full_regs,
+        half_regs,
+        branchstack,
+        instrlen,
+        shared_size_bytes,
+        threadsize_mode,
+        reflect_flags,
+        local_id_regid,
+        wgid_constid,
+        wgsize_constid,
+        wgoffset_constid,
+        pvtmem_size_per_item,
+        pvtmem_total_size,
+        pvtmem_stack_offset,
+        pvtmem_per_wave,
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NmV2ComputePipelineBinding {
+    pub shader_id: u64,
+    pub shader_offset: u64,
+    pub pvt_id: u64,
+    pub shader_gen: u32,
+    pub shader_kind: u16,
+    pub shader_flags: u16,
+    pub pvt_gen: u32,
+    pub pvt_kind: u16,
+    pub pvt_flags: u16,
+    pub constlen_vec4s: u32,
+    pub full_regs: u32,
+    pub half_regs: u32,
+    pub branchstack: u32,
+    pub instrlen: u32,
+    pub shared_size_bytes: u32,
+    pub threadsize_mode: u32,
+    pub reflect_flags: u32,
+    pub local_id_regid: u32,
+    pub wgid_constid: u32,
+    pub wgsize_constid: u32,
+    pub wgoffset_constid: u32,
+    pub pvtmem_size_per_item: u32,
+    pub pvtmem_total_size: u32,
+    pub pvtmem_stack_offset: u32,
+    pub pvtmem_per_wave: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NmV2ComputePipelineBinding>() == 104);
+    assert!(core::mem::offset_of!(NmV2ComputePipelineBinding, branchstack) == 52);
+};
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_bind_compute_pipeline_desc(
+    batch: *mut NmV2CommandBatch,
+    binding: *const NmV2ComputePipelineBinding,
+) -> i32 {
+    let Some(binding) = (unsafe { binding.as_ref() }) else {
+        return NM_V2_ERR_INVALID_ARG;
+    };
+    if binding.branchstack > 64 {
+        return NM_V2_ERR_INVALID_ARG;
+    }
+    bind_compute_pipeline(batch, *binding)
+}
+
+fn bind_compute_pipeline(batch: *mut NmV2CommandBatch, args: NmV2ComputePipelineBinding) -> i32 {
+    let NmV2ComputePipelineBinding {
+        shader_id,
+        shader_offset,
+        pvt_id,
+        shader_gen,
+        shader_kind,
+        shader_flags,
+        pvt_gen,
+        pvt_kind,
+        pvt_flags,
+        constlen_vec4s,
+        full_regs,
+        half_regs,
+        branchstack,
+        instrlen,
+        shared_size_bytes,
+        threadsize_mode,
+        reflect_flags,
+        local_id_regid,
+        wgid_constid,
+        wgsize_constid,
+        wgoffset_constid,
+        pvtmem_size_per_item,
+        pvtmem_total_size,
+        pvtmem_stack_offset,
+        pvtmem_per_wave,
+    } = args;
     guard_ffi(|| {
         if batch.is_null() || shader_id == 0 {
             return NM_V2_ERR_INVALID_ARG;
@@ -6514,6 +6620,74 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_binding_descriptor_preserves_branchstack_and_private_memory() {
+        let mut dev = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut shader = NmV2ResourceInfo::default();
+        let mut scratch = NmV2ResourceInfo::default();
+        for out in [&mut shader, &mut scratch] {
+            assert_eq!(nm_v2_resource_alloc(
+                dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16,
+                4096, 1, 4096, 0, out,
+            ), NM_V2_OK);
+        }
+        let mut batch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut binding = NmV2ComputePipelineBinding {
+            shader_id: shader.token_id,
+            shader_gen: shader.token_generation,
+            shader_kind: shader.token_kind,
+            shader_flags: shader.token_flags,
+            constlen_vec4s: 48,
+            full_regs: 12,
+            branchstack: 102_833_260,
+            instrlen: 16,
+            shared_size_bytes: 1024,
+            pvt_id: scratch.token_id,
+            pvt_gen: scratch.token_generation,
+            pvt_kind: scratch.token_kind,
+            pvt_flags: scratch.token_flags,
+            pvtmem_size_per_item: 16,
+            pvtmem_total_size: 4096,
+            pvtmem_per_wave: 1,
+            ..NmV2ComputePipelineBinding::default()
+        };
+        assert_eq!(unsafe { nm_v2_batch_bind_compute_pipeline_desc(batch, &binding) }, NM_V2_ERR_INVALID_ARG);
+        binding.branchstack = 64;
+        assert_eq!(unsafe { nm_v2_batch_bind_compute_pipeline_desc(batch, &binding) }, NM_V2_OK);
+
+        let device = unsafe { &*dev };
+        let mut inner = device.inner.lock().unwrap();
+        let plan = {
+            let batch = unsafe { &*batch };
+            let mut plan = batch.plan.lock().unwrap();
+            core::mem::replace(&mut *plan, CommandPlan::new(0, BackendKind::XnuAdreno, 0, 0))
+        };
+        let generation = inner.backend.address_space_generation();
+        let DeviceInner {ref registry, ref mut cache, ..} = *inner;
+        let wire = plan.freeze_to_batch_inprocess(registry, cache, generation).unwrap().batch_bytes;
+        let header = unsafe {
+            wire.as_ptr().cast::<native_metal_schema::NmCommandBatchHeader>().read_unaligned()
+        };
+        assert_eq!(header.command_count, 1);
+        let command = unsafe {
+            wire.as_ptr().add(header.commands_offset as usize).cast::<native_metal_schema::NmCommandRecord>().read_unaligned()
+        };
+        assert_eq!(command.opcode, native_metal_schema::CommandOpcode::BindComputePipeline as u16);
+        assert_eq!(&command.inline_args[1..], &[48, 12, 0, 64]);
+        let reflection = unsafe {
+            wire.as_ptr().add((header.payload_offset + command.payload_offset) as usize)
+                .cast::<ComputePipelineReflectionPayload>().read_unaligned()
+        };
+        assert_eq!(reflection.pvtmem_va, scratch.gpu_va);
+        assert_eq!(reflection.pvtmem_stack_offset, 4096);
+        assert_eq!(reflection.flags & (1 << 7), 1 << 7);
+        drop(inner);
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+    }
 
     #[test]
     fn ffi_device_resource_blit_commit_wait_and_deferred_destroy() {

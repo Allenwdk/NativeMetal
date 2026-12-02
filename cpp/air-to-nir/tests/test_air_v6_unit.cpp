@@ -456,6 +456,61 @@ bool test_b1_p0_4_tex3way_phi_null(struct ir3_compiler *ir3) {
     return true;
 }
 
+bool test_direct_texture_presence(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t ti1 = mb.t_int(1);
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t texture = mb.t_ptr(mb.t_opaque("metal.texture2d"), 1);
+    const uint32_t is_null = mb.add_func("air.is_null_texture_2d.f32", mb.t_fn(ti1, {texture}), true);
+    const uint32_t fragment = mb.add_func("direct_texture_presence", mb.t_fn(tf32, {texture}), false);
+    const auto absent = mb.add_const_float(tf32, 0);
+    const auto present = mb.add_const_float(tf32, 1);
+    mb.begin_func_body(fragment, 1);
+    AirInst call{};
+    call.kind = InstKind::Call;
+    call.type_id = ti1;
+    call.callee_val_id = mb.mod.functions[is_null].value_id;
+    call.operands = {mb.mod.functions[fragment].arg_value_ids[0]};
+    const auto predicate = mb.emit(fragment, 0, call);
+    AirInst select{};
+    select.kind = InstKind::Select;
+    select.type_id = tf32;
+    select.operands = {predicate, absent, present};
+    const auto color = mb.emit(fragment, 0, select);
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tf32;
+    ret.operands = {color};
+    mb.emit(fragment, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fragment].value_id;
+    ep.func_name = "direct_texture_presence";
+    AirArgMeta input{};
+    input.kind = AirArgKind::Texture;
+    input.location_index = 75;
+    input.has_location_index = true;
+    input.tex_dim = 2;
+    ep.inputs = {input};
+    AirOutputMeta output{};
+    output.kind = AirOutputKind::RenderTarget;
+    ep.outputs = {output};
+    LoweringOptions opts{};
+    opts.bindless = true;
+    opts.fs_desc_set_1 = true;
+    opts.capture_nir = true;
+    const auto result = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (result.status != NM_AIR_OK ||
+        !(result.reflection.flags & NM_AIR_REFL_TEXTURE_PRESENCE) ||
+        result.nir_text.find("load_ubo") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] direct texture presence: %s\n%s\n",
+                     result.error_detail.c_str(), result.nir_text.c_str());
+        return false;
+    }
+    std::puts("[PASS] directly bound texture null predicate reads a stage UBO");
+    return true;
+}
+
 // 4. B1-P0.5: Multi-exit helper returning distinct storage-base pointers!
 bool test_b1_p0_5_multi_exit_helper_ptr(struct ir3_compiler *ir3) {
     ModBuilder mb;
@@ -1633,8 +1688,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v15-uke+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v15-uke compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v16-uke+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v16-uke compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -2338,6 +2393,7 @@ int main() {
     if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
     if (!test_b1_p0_3_select_ptr_and_null(ir3)) ++failures;
     if (!test_b1_p0_4_tex3way_phi_null(ir3)) ++failures;
+    if (!test_direct_texture_presence(ir3)) ++failures;
     if (!test_b1_p0_5_multi_exit_helper_ptr(ir3)) ++failures;
     if (!test_b1_p0_6_nested_struct_array_phi(ir3)) ++failures;
     if (!test_b1_p0_7_narrow_fb_fetch(ir3)) ++failures;

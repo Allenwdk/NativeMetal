@@ -209,6 +209,35 @@ int32_t nm_v2_batch_bind_compute_pipeline_ex2(NmV2CommandBatch *batch, uint64_t 
                                               uint32_t pvtmem_total_size,
                                               uint32_t pvtmem_stack_offset,
                                               uint32_t pvtmem_per_wave);
+typedef struct NmV2ComputePipelineBinding {
+    uint64_t shader_id;
+    uint64_t shader_offset;
+    uint64_t pvt_id;
+    uint32_t shader_gen;
+    uint16_t shader_kind;
+    uint16_t shader_flags;
+    uint32_t pvt_gen;
+    uint16_t pvt_kind;
+    uint16_t pvt_flags;
+    uint32_t constlen_vec4s;
+    uint32_t full_regs;
+    uint32_t half_regs;
+    uint32_t branchstack;
+    uint32_t instrlen;
+    uint32_t shared_size_bytes;
+    uint32_t threadsize_mode;
+    uint32_t reflect_flags;
+    uint32_t local_id_regid;
+    uint32_t wgid_constid;
+    uint32_t wgsize_constid;
+    uint32_t wgoffset_constid;
+    uint32_t pvtmem_size_per_item;
+    uint32_t pvtmem_total_size;
+    uint32_t pvtmem_stack_offset;
+    uint32_t pvtmem_per_wave;
+} NmV2ComputePipelineBinding;
+int32_t nm_v2_batch_bind_compute_pipeline_desc(NmV2CommandBatch *batch,
+                                               const NmV2ComputePipelineBinding *binding);
 int32_t nm_v2_batch_set_compute_bindless(NmV2CommandBatch *batch, uint32_t slot,
                                          uint64_t pool_id, uint32_t pool_gen,
                                          uint16_t pool_kind, uint16_t pool_flags);
