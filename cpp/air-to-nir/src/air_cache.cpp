@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <map>
+#include <new>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -448,6 +449,11 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
 
 } // namespace
 
+struct NmAirCacheEntry {
+    NmAirCacheKey key;
+    std::vector<uint8_t> bytes;
+};
+
 extern "C" {
 
 NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
@@ -703,11 +709,12 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     return NM_AIR_OK;
 }
 
-NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
-                                    const NmAirCacheKey *key,
-                                    const NmAirCompiledShader *shader) {
-    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
-        !shader->ir3_bytes || shader->ir3_byte_count == 0) {
+NmAirCacheStatus nm_air_cache_encode(const NmAirCacheKey *key, const NmAirCompiledShader *shader,
+                                     NmAirCacheEntry **entry) try {
+    if (!entry) return NM_AIR_CACHE_ERR_INVALID;
+    *entry = nullptr;
+    if (!valid_hex_key(key) || !shader || !shader->ir3_bytes || shader->ir3_byte_count == 0 ||
+        shader->ir3_byte_count > kMaxCacheFileBytes) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
 
@@ -856,18 +863,31 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     // Header must be exactly 128 bytes
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
+    if (file_buf.size() > kMaxCacheFileBytes) return NM_AIR_CACHE_ERR_INVALID;
+    *entry = new NmAirCacheEntry{*key, std::move(file_buf)};
+    return NM_AIR_CACHE_ENCODED;
+} catch (const std::bad_alloc &) {
+    return NM_AIR_CACHE_ERR_OOM;
+}
 
-    const std::string sub = cache_subdir_path(cache_dir, *key);
-    if (!mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+size_t nm_air_cache_entry_size(const NmAirCacheEntry *entry) {
+    return entry ? entry->bytes.size() : 0;
+}
 
-    const std::string final_path = cache_entry_path(cache_dir, *key);
+void nm_air_cache_entry_free(NmAirCacheEntry *entry) {
+    delete entry;
+}
+
+static NmAirCacheStatus publish_at(int dir, const std::string &prefix, const NmAirCacheEntry &entry) {
+    const NmAirCacheKey &key = entry.key;
+    const std::string final_path = prefix + std::string(key.hex, 64) + ".nmir3";
     char suffix[64];
     std::snprintf(suffix, sizeof(suffix), ".%ld.%llu.tmp",
                   static_cast<long>(::getpid()),
                   static_cast<unsigned long long>(g_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
-    const std::string tmp_path = sub + "/." + std::string(key->hex, 16) + suffix;
+    const std::string tmp_path = prefix + "." + std::string(key.hex, 16) + suffix;
 
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    const int fd = ::openat(dir, tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) return NM_AIR_CACHE_ERR_IO;
     // Ensure shared system cache entries written by _windowserver remain world-readable even under umask 0077.
     struct stat fstb{};
@@ -875,42 +895,74 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         (void)::fchmod(fd, 0644);
     }
 
-    const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
+    const bool wrote = write_all(fd, entry.bytes.data(), entry.bytes.size());
     const bool synced = wrote && fsync_fd(fd);
     const bool closed = (::close(fd) == 0);
     if (!synced || !closed) {
-        (void)::unlink(tmp_path.c_str());
+        (void)::unlinkat(dir, tmp_path.c_str(), 0);
         return NM_AIR_CACHE_ERR_IO;
     }
 
-    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
-        (void)::unlink(tmp_path.c_str());
+    if (::renameat(dir, tmp_path.c_str(), dir, final_path.c_str()) != 0) {
+        (void)::unlinkat(dir, tmp_path.c_str(), 0);
         return NM_AIR_CACHE_ERR_IO;
     }
 
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
-    }
     return NM_AIR_CACHE_STORED;
+}
+
+NmAirCacheStatus nm_air_cache_publish(const char *cache_dir, const NmAirCacheEntry *entry) try {
+    if (!cache_dir || !cache_dir[0] || !entry) return NM_AIR_CACHE_ERR_INVALID;
+    const std::string sub = cache_subdir_path(cache_dir, entry->key);
+    if (!mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+    const auto status = publish_at(AT_FDCWD, sub + "/", *entry);
+    if (status == NM_AIR_CACHE_STORED) {
+        const int dfd = ::open(sub.c_str(), O_RDONLY | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)::fsync(dfd);
+            (void)::close(dfd);
+        }
+    }
+    return status;
+} catch (const std::bad_alloc &) {
+    return NM_AIR_CACHE_ERR_OOM;
+}
+
+NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                    const NmAirCacheKey *key,
+                                    const NmAirCompiledShader *shader) {
+    if (!cache_dir || !cache_dir[0]) return NM_AIR_CACHE_ERR_INVALID;
+    NmAirCacheEntry *entry = nullptr;
+    const auto status = nm_air_cache_encode(key, shader, &entry);
+    if (status != NM_AIR_CACHE_ENCODED) return status;
+    const auto written = nm_air_cache_publish(cache_dir, entry);
+    nm_air_cache_entry_free(entry);
+    return written;
 }
 
 static bool system_cache_owner(const struct stat &st, uint32_t owner) {
     return (st.st_uid == 0 || st.st_uid == owner) && !(st.st_mode & 0022);
 }
 
-static int open_system_cache_entry(const char *mount, const NmAirCacheKey &key, uint32_t owner) {
+static bool trusted_cache_fd(int fd, uint32_t owner) {
+    struct stat st{};
+    return ::fstat(fd, &st) == 0 && system_cache_owner(st, owner);
+}
+
+static int open_owned_cache_shard(const char *directory, const NmAirCacheKey &key, uint32_t owner,
+                                   bool system_mount, bool create) {
     const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    int dir = ::open(mount, flags);
+    int dir = ::open(directory, flags);
     const char first[] = {key.hex[0], key.hex[1], 0};
     const char second[] = {key.hex[2], key.hex[3], 0};
     const char *components[] = {"air-v3", first, second};
-    for (const char *component : components) {
+    for (unsigned i = system_mount ? 0u : 1u; i < 3; ++i) {
         if (dir < 0) return -1;
-        struct stat st{};
-        const bool trusted = ::fstat(dir, &st) == 0 && system_cache_owner(st, owner);
+        const bool trusted = trusted_cache_fd(dir, owner);
+        const char *component = components[i];
+        if (trusted && create && ::mkdirat(dir, component, 0755) == 0) {
+            (void)::fsync(dir);
+        }
         const int child = trusted ? ::openat(dir, component, flags) : -1;
         const int error = trusted ? errno : EACCES;
         ::close(dir);
@@ -918,11 +970,20 @@ static int open_system_cache_entry(const char *mount, const NmAirCacheKey &key, 
         dir = child;
     }
     if (dir < 0) return -1;
-    struct stat st{};
-    const bool trusted = ::fstat(dir, &st) == 0 && system_cache_owner(st, owner);
-    const std::string name = std::string(key.hex, 64) + ".nmir3";
-    const int fd = trusted ? ::openat(dir, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) : -1;
-    const int error = trusted ? errno : EACCES;
+    if (trusted_cache_fd(dir, owner)) return dir;
+    ::close(dir);
+    errno = EACCES;
+    return -1;
+}
+
+static int open_owned_cache_entry(const char *directory, const NmAirCacheKey &key, uint32_t owner,
+                                   bool system_mount) {
+    const int dir = open_owned_cache_shard(directory, key, owner, system_mount, false);
+    if (dir < 0) return -1;
+    char name[sizeof(key.hex) + 6];
+    std::snprintf(name, sizeof(name), "%s.nmir3", key.hex);
+    const int fd = ::openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    const int error = errno;
     ::close(dir);
     errno = error;
     return fd;
@@ -930,13 +991,13 @@ static int open_system_cache_entry(const char *mount, const NmAirCacheKey &key, 
 
 static NmAirCacheStatus load_cache(const char *cache_dir, uint32_t chip_id,
                                     const NmAirCacheKey *key, NmAirCompiledShader *out_shader,
-                                    const uint32_t *system_owner) {
+                                    const uint32_t *system_owner, bool system_mount = false) {
     if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
 
-    const int fd = system_owner ? open_system_cache_entry(cache_dir, *key, *system_owner) :
+    const int fd = system_owner ? open_owned_cache_entry(cache_dir, *key, *system_owner, system_mount) :
         ::open(cache_entry_path(cache_dir, *key).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
@@ -1124,7 +1185,34 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir, uint32_t chip_id,
 
 NmAirCacheStatus nm_air_cache_load_system(const char *mount, uint32_t owner, uint32_t chip_id,
                                           const NmAirCacheKey *key, NmAirCompiledShader *out_shader) {
-    return load_cache(mount, chip_id, key, out_shader, &owner);
+    return load_cache(mount, chip_id, key, out_shader, &owner, true);
+}
+
+NmAirCacheStatus nm_air_cache_promote_owned(const char *source, const char *destination,
+                                            uint32_t owner, uint32_t chip_id,
+                                            const NmAirCacheKey *key) {
+    if (!destination || !destination[0]) return NM_AIR_CACHE_ERR_INVALID;
+    NmAirCompiledShader shader{};
+    auto status = load_cache(source, chip_id, key, &shader, &owner);
+    if (status != NM_AIR_CACHE_HIT) return status;
+
+    NmAirCacheEntry *entry = nullptr;
+    status = nm_air_cache_encode(key, &shader, &entry);
+    nm_air_shader_free(&shader);
+    if (status != NM_AIR_CACHE_ENCODED) return status;
+    const int dir = open_owned_cache_shard(destination, *key, owner, false, true);
+    status = NM_AIR_CACHE_ERR_IO;
+    if (dir >= 0) {
+        try {
+            status = publish_at(dir, "", *entry);
+            if (status == NM_AIR_CACHE_STORED) (void)::fsync(dir);
+        } catch (const std::bad_alloc &) {
+            status = NM_AIR_CACHE_ERR_OOM;
+        }
+        ::close(dir);
+    }
+    nm_air_cache_entry_free(entry);
+    return status;
 }
 
 NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
