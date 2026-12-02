@@ -1,11 +1,13 @@
 use core::mem::{align_of, offset_of, size_of};
 
+pub const ADRENO732_CHIP_ID: u32 = 0x4303_0B00;
+pub const ADRENO732_GMEM_BYTES: u32 = 0x18_0000;
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
 
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
+    matches!(chip_id, ADRENO732_CHIP_ID | ADRENO740_CHIP_ID | ADRENO750_CHIP_ID)
 }
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
@@ -141,6 +143,20 @@ pub enum PixelFormat {
     Rgba32Uint = 123,
     Rgba32Sint = 124,
     Rgba32Float = 125,
+    Bc1Rgba = 130,
+    Bc1RgbaSrgb = 131,
+    Bc2Rgba = 132,
+    Bc2RgbaSrgb = 133,
+    Bc3Rgba = 134,
+    Bc3RgbaSrgb = 135,
+    Bc4RUnorm = 140,
+    Bc4RSnorm = 141,
+    Bc5RgUnorm = 142,
+    Bc5RgSnorm = 143,
+    Bc6hRgbFloat = 150,
+    Bc6hRgbUfloat = 151,
+    Bc7RgbaUnorm = 152,
+    Bc7RgbaUnormSrgb = 153,
     Gbgr422 = 240,
     Bgrg422 = 241,
     Depth16Unorm = 250,
