@@ -8510,6 +8510,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 @interface NMV2DeviceMethods : NSObject
 - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                 preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
                                                               error:(NSError **)error;
@@ -9279,7 +9280,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     }
     if (needsAlignShadow && _res.cpu_ptr != nullptr) {
         const NSUInteger shadowBpr = (bpr + 63u) & ~((NSUInteger)63u);
-        const uint64_t rawShadowSlice = (uint64_t)shadowBpr * nblocksY;
+        const uint64_t rawShadowSlice = (uint64_t)shadowBpr * rowCount;
         const uint64_t shadowSliceStride = multiLayer ? ((rawShadowSlice + 4095ULL) & ~4095ULL) : rawShadowSlice;
         const uint64_t shadowTotal = shadowSliceStride * (uint64_t)zOrLayers;
         NmV2ResourceInfo shadowInfo{};
@@ -9308,7 +9309,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         tex->_isBufferShadow = YES;
         tex->_bufShadowOrigBpr = bpr;
         tex->_bufShadowLastRowBytes = (NSUInteger)rowPixelsBytes;
-        tex->_bufShadowHeight = (NSUInteger)nblocksY;
+        tex->_bufShadowHeight = (NSUInteger)rowCount;
         tex->_bufShadowSlices = zOrLayers;
         tex->_bufShadowSrcSliceStride = sliceStride;
         tex->_bufShadowDstSliceStride = shadowSliceStride;
@@ -13825,6 +13826,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     id<MTLComputePipelineState> specPso =
         [(NMV2DeviceMethods *)dev _newComputePipelineStateWithFunction:_function
                                                        linkedFunctions:_linkedFunctionsDescriptor
+                                                    preloadedLibraries:nil
                                                                  label:_label
                                                      localSizeOverride:ls
                                                                  error:&specErr];
@@ -18098,13 +18100,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         _batch = nullptr;
     }
 }
-// Parallel render encoders and sparse resource-state encoders are not implemented.
-- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:
-    (MTLRenderPassDescriptor *)renderPassDescriptor {
-    (void)renderPassDescriptor;
-    NM_V2_NOTE_UNSUPPORTED("");
-    return nil;
-}
+// Sparse resource-state encoders are not implemented.
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
     NM_V2_NOTE_UNSUPPORTED("");
     return nil;
@@ -27740,6 +27736,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                               error:(NSError **)error {
     return [self _newComputePipelineStateWithFunction:computeFunction
                                       linkedFunctions:linkedFunctions
+                                   preloadedLibraries:preloadedLibraries
                                                 label:label
                                     localSizeOverride:nullptr
                                                 error:error];
@@ -27747,6 +27744,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                 preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
                                                               error:(NSError **)error {

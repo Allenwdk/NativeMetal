@@ -223,6 +223,7 @@ fn main() {
     )
     .unwrap();
     plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+    plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
     plan.end_render_pass().unwrap();
 
     let frozen = plan.freeze_to_batch(&reg, &mut cache, as_gen).unwrap();

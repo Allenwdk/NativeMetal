@@ -1171,8 +1171,6 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     if (params->tex_type == NM_A740_TEX_3D) {
         // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
         // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
-        const uint32_t bw = desc_bw;
-        const uint32_t bh = desc_bh;
         const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
         uint64_t slice0 = array_pitch;
         uint64_t min_3d_layer_size = 0;

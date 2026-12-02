@@ -10184,12 +10184,12 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
         cfg.p2_steps = {draw};
         expect_full(run(cfg, desk, plan), plan);
     }
-    // 6. With the default 16K-dword IB limit and an inline body, 128 dirty-rect draws over all 9 tiles
+    // 6. With the default 16K-dword IB limit and an inline body, 256 dirty-rect draws over all 9 tiles
     //    exceed the budget (SYSMEM fallback); the 4 clipped tiles fit, so the pass stays in GMEM.
     {
         Cfg cfg{};
         cfg.steps = {dirty};
-        for (uint32_t d = 0; d < 128u; ++d) cfg.steps.push_back(draw);
+        for (uint32_t d = 0; d < 256u; ++d) cfg.steps.push_back(draw);
         NmA740GmemTilePlan plan{};
         const Scan s = run(cfg, nm::pm4::IbLimits{}, plan);
         expect_clip(s, plan, cfg, 992u, 700u, 1408u, 1000u);
@@ -11000,26 +11000,39 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             NmCommandRecord sf{};
             sf.opcode = NM_CMD_SIGNAL_FENCE;
             sf.pass_id = 1;
+            // Marker command placed between SIGNAL_FENCE and END_PASS so we can distinguish
+            // SIGNAL_FENCE's in-pass CCU_CLEAN_COLOR from emit_sysmem_render_pass_end()'s
+            // barrier (which PR#30 coalesces when nothing writes GPU state in between).
+            NmCommandRecord mark{};
+            mark.opcode = NM_CMD_SET_BLEND_COLOR;
+            mark.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            mark.pass_id = 1;
+            mark.inline_args[0] = 0x3F800000ULL; // red = 1.0f (distinct from default 0.0f)
+            mark.inline_args[1] = 0;
             NmCommandRecord ep{};
             ep.opcode = NM_CMD_END_PASS;
             ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
             ep.pass_id = 1;
             ep.inline_args[0] = 1;
 
-            std::vector<NmCommandRecord> cmds = with_fence ? std::vector<NmCommandRecord>{bp, sf, ep}
-                                                           : std::vector<NmCommandRecord>{bp, ep};
+            std::vector<NmCommandRecord> cmds = with_fence ? std::vector<NmCommandRecord>{bp, sf, mark, ep}
+                                                           : std::vector<NmCommandRecord>{bp, mark, ep};
             auto b = build_batch(as_gen, cmds, ress, {}, {}, pl);
             NmPm4EmitConfig cfg{16384, 256, 1024, 128, NM_ADRENO740_CHIP_ID, 0u};
             NmPm4SegmentedResult res{};
             assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
             uint32_t clean_cnt = 0u;
             bool after_direct = false;
-            // Exclude the 10-dword IB1 close tail so we count strictly inside the pass.
-            const uint32_t scan_end = res.word_count - 10u;
-            for (uint32_t i = 0; i < scan_end;) {
+            const uint32_t reg_blend_r = A6XX_RB_BLEND_CONSTANT_RED_FP32(.rb_blend_constant_red_fp32 = 0.0f).reg;
+            for (uint32_t i = 0; i < res.word_count;) {
                 const uint32_t hdr = res.words[i];
                 const uint32_t type = hdr >> 28u;
                 const uint32_t cnt = (type == 4u) ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+                if (type == 4u && after_direct && cnt >= 1u &&
+                    ((hdr >> 8u) & 0x3FFFFu) == reg_blend_r &&
+                    res.words[i + 1u] == 0x3F800000u) {
+                    break;
+                }
                 if (type == 7u && cnt >= 1u) {
                     const uint32_t op = (hdr >> 16u) & 0x7Fu;
                     if (op == CP_SET_MARKER && (res.words[i + 1u] & 0xFu) == static_cast<uint32_t>(RM6_DIRECT_RENDER)) {
@@ -12175,7 +12188,7 @@ static void test_mobile_etc2_and_astc_descriptors_and_blits() {
             return st;
         };
         assert(run_astc_b2t(6u, 6u) == NM_EMIT_OK);
-        assert(run_astc_b2t(4u, 0u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(run_astc_b2t(4u, 0u) == NM_EMIT_ERR_INVALID_ALIGNMENT);
     }
 }
 
