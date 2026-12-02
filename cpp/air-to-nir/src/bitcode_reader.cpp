@@ -131,10 +131,20 @@ enum MetadataCode : uint32_t {
     MD_NODE = 3,
     MD_NAME = 4,
     MD_DISTINCT_NODE = 5,
+    MD_KIND = 6,
+    MD_OLD_NODE = 8,
     MD_NAMED_NODE = 10,
+    MD_ATTACHMENT = 11,
     MD_STRINGS = 35,
+    MD_GLOBAL_DECL_ATTACHMENT = 36,
     MD_INDEX_OFFSET = 38,
     MD_INDEX = 39,
+};
+
+enum ValueSymtabCode : uint32_t {
+    VST_CODE_ENTRY = 1,
+    VST_CODE_BBENTRY = 2,
+    VST_CODE_FNENTRY = 3,
 };
 
 int64_t decode_svbr(uint64_t v) {
@@ -309,10 +319,33 @@ public:
             }
         }
 
+        // Materialize synthetic MdKind::Value slots for LLVM < 3.6 MD_OLD_NODE typed-value operands
+        // strictly AFTER all module metadata blocks finish so real metadata slot IDs are never shifted.
+        for (const auto &fix : old_md_value_fixups_) {
+            if (fix.node_slot < mod_.metadata.size() &&
+                fix.op_index < mod_.metadata[fix.node_slot].operands.size()) {
+                const uint32_t synth_id = static_cast<uint32_t>(mod_.metadata.size());
+                AirMetadata vmd;
+                vmd.kind = MdKind::Value;
+                vmd.val_type_id = fix.val_type_id;
+                vmd.val_id = fix.val_id;
+                mod_.metadata.push_back(std::move(vmd));
+                mod_.metadata[fix.node_slot].operands[fix.op_index] = synth_id;
+            }
+        }
+        old_md_value_fixups_.clear();
+
         return true;
     }
 
 private:
+    struct OldMdValueFixup {
+        uint32_t node_slot = 0;
+        uint32_t op_index = 0;
+        uint32_t val_type_id = 0;
+        uint32_t val_id = 0;
+    };
+    std::vector<OldMdValueFixup> old_md_value_fixups_;
     BitReader br_;
     AirModule &mod_;
     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
@@ -883,6 +916,31 @@ private:
                         mod_.metadata.push_back(std::move(md));
                         return true;
                     }
+                    case MD_OLD_NODE: {
+                        // LLVM < 3.6 / AIR 1.x metadata node: [n x (type_id, val_or_md_id)].
+                        const uint32_t node_slot = static_cast<uint32_t>(mod_.metadata.size());
+                        AirMetadata md;
+                        md.kind = MdKind::Node;
+                        md.is_distinct = false;
+                        const size_t pair_count = rec.vals.size() / 2u;
+                        md.operands.reserve(pair_count);
+                        for (size_t pi = 0; pi < pair_count; ++pi) {
+                            const uint32_t tid = static_cast<uint32_t>(rec.vals[pi * 2u]);
+                            const uint32_t val = static_cast<uint32_t>(rec.vals[pi * 2u + 1u]);
+                            if (tid < mod_.types.size() && mod_.types[tid].kind == TypeKind::Metadata) {
+                                // 0-based metadata index in MD_OLD_NODE -> 1-based slot in mod_.metadata.
+                                md.operands.push_back(val + 1u);
+                            } else if (tid < mod_.types.size() && mod_.types[tid].kind == TypeKind::Void) {
+                                md.operands.push_back(0u);
+                            } else {
+                                const uint32_t op_idx = static_cast<uint32_t>(md.operands.size());
+                                md.operands.push_back(0u);
+                                old_md_value_fixups_.push_back({node_slot, op_idx, tid, val});
+                            }
+                        }
+                        mod_.metadata.push_back(std::move(md));
+                        return true;
+                    }
                     case MD_NAME:
                         pending_md_name = vals_to_string(rec.vals);
                         return true;
@@ -896,8 +954,12 @@ private:
                         pending_md_name.clear();
                         return true;
                     }
+                    case MD_KIND:
+                    case MD_ATTACHMENT:
+                    case MD_GLOBAL_DECL_ATTACHMENT:
                     case MD_INDEX_OFFSET:
                     case MD_INDEX:
+                        // Non-slotted metadata records in LLVM bitcode: must NEVER push to mod_.metadata!
                         return true;
                     default:
                         // Other debug-info metadata records (DILocation, etc.) still occupy a metadata slot!
@@ -998,11 +1060,10 @@ private:
                 if (sid == BLK_CONSTANTS) {
                     return parse_constants_block(saw, sub_end, fn, e);
                 }
-                if (sid == BLK_METADATA) {
-                    // Function-local metadata blocks share the module metadata ID sequence!
-                    return parse_metadata_block(saw, sub_end, e);
-                }
-                // Skip VALUE_SYMTAB, METADATA_ATTACHMENT, USELIST inside functions.
+                // Function-local METADATA_BLOCK is function-scoped in LLVM bitcode and must NOT
+                // permanently append to module-level mod_.metadata (doing so shifts module metadata
+                // IDs whenever a module-level METADATA_BLOCK follows FUNCTION_BLOCK!).
+                // Skip function-local METADATA, VALUE_SYMTAB, METADATA_ATTACHMENT, USELIST.
                 return true;
             },
             [&](const Record &rec, std::string &e) {
@@ -1571,6 +1632,52 @@ private:
             err);
     }
 
+    bool parse_value_symtab_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+        return walk_block(
+            BLK_VALUE_SYMTAB, abbrev_w, end_pos,
+            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+            [&](const Record &rec, std::string &) {
+                size_t name_start = 0;
+                if (rec.code == VST_CODE_ENTRY &&
+                    (rec.vals.size() >= 2 || (rec.vals.size() >= 1 && rec.blob_ptr && rec.blob_len > 0))) {
+                    name_start = 1;
+                } else if (rec.code == VST_CODE_FNENTRY &&
+                           (rec.vals.size() >= 3 || (rec.vals.size() >= 2 && rec.blob_ptr && rec.blob_len > 0))) {
+                    name_start = 2;
+                } else {
+                    return true;
+                }
+                const uint32_t vid = static_cast<uint32_t>(rec.vals[0]);
+                if (vid >= mod_.values.size()) return true;
+                std::string name;
+                if (rec.blob_ptr && rec.blob_len > 0) {
+                    size_t nlen = 0;
+                    while (nlen < rec.blob_len && rec.blob_ptr[nlen] != 0) ++nlen;
+                    name.assign(reinterpret_cast<const char *>(rec.blob_ptr), nlen);
+                } else {
+                    name.reserve(rec.vals.size() - name_start);
+                    for (size_t i = name_start; i < rec.vals.size(); ++i) {
+                        const uint8_t ch = static_cast<uint8_t>(rec.vals[i] & 0xFFu);
+                        if (ch == 0) break;
+                        name.push_back(static_cast<char>(ch));
+                    }
+                }
+                if (name.empty()) return true;
+                const auto &ref = mod_.values[vid];
+                if (ref.kind == ValueKind::Function && ref.index < mod_.functions.size()) {
+                    if (mod_.functions[ref.index].name.empty()) {
+                        mod_.functions[ref.index].name = std::move(name);
+                    }
+                } else if (ref.kind == ValueKind::GlobalVar && ref.index < mod_.globals.size()) {
+                    if (mod_.globals[ref.index].name.empty()) {
+                        mod_.globals[ref.index].name = std::move(name);
+                    }
+                }
+                return true;
+            },
+            err);
+    }
+
     bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
         return walk_block(
             BLK_MODULE, abbrev_w, end_pos,
@@ -1582,12 +1689,14 @@ private:
                         return parse_type_block(saw, sub_end, e);
                     case BLK_CONSTANTS:
                         return parse_constants_block(saw, sub_end, nullptr, e);
+                    case BLK_VALUE_SYMTAB:
+                        return parse_value_symtab_block(saw, sub_end, e);
                     case BLK_METADATA:
                         return parse_metadata_block(saw, sub_end, e);
                     case BLK_FUNCTION:
                         return parse_function_block(saw, sub_end, e);
                     default:
-                        // PARAMATTR, PARAMATTR_GROUP, VALUE_SYMTAB, METADATA_ATTACHMENT, USELIST
+                        // PARAMATTR, PARAMATTR_GROUP, METADATA_ATTACHMENT, USELIST, METADATA_KIND_BLOCK
                         return true;
                 }
             },

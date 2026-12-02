@@ -696,6 +696,7 @@ mod tests {
             render_mode: RenderMode::Sysmem,
             stencil_clear_value: 0,
             stencil_flags: 0,
+            separate_stencil_attachment: None,
         };
         let pso = RenderPipelineState {
             vs_shader: vs,
@@ -864,6 +865,7 @@ mod tests {
             render_mode: RenderMode::Sysmem,
             stencil_clear_value: 0,
             stencil_flags: 0,
+            separate_stencil_attachment: None,
         };
         let _pid = plan.begin_render_pass_with_desc(rp, true).unwrap();
         plan.set_graphics_bindless_with_refs(
@@ -920,6 +922,7 @@ mod tests {
                 render_mode: RenderMode::Sysmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1054,6 +1057,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
             stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1083,6 +1087,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
             stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1112,6 +1117,7 @@ mod tests {
                         clear_value: [0; 4],
                     }],
                     depth_stencil_attachment: None,
+                    separate_stencil_attachment: None,
                     render_width: 3048,
                     render_height: 2030,
                     sample_count: 1,
@@ -1147,6 +1153,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
             stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1182,6 +1189,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1230,6 +1238,7 @@ mod tests {
                         << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
                     | ((StoreAction::DontCare as u32)
                         << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT),
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1267,6 +1276,7 @@ mod tests {
                         << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
                     | ((StoreAction::Store as u32)
                         << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT),
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1407,6 +1417,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -1548,6 +1559,7 @@ mod tests {
                         clear_value: [0; 4],
                     }],
                     depth_stencil_attachment: None,
+                    separate_stencil_attachment: None,
                     render_width: 1200,
                     render_height: 801,
                     sample_count: 1,
@@ -1721,6 +1733,7 @@ mod tests {
             RenderPassDescriptor {
                 color_attachments: colors,
                 depth_stencil_attachment: ds,
+                separate_stencil_attachment: None,
                 render_width: 1024,
                 render_height: 768,
                 sample_count: 1,
@@ -1988,6 +2001,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -2038,6 +2052,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -2070,6 +2085,7 @@ mod tests {
                     render_mode: RenderMode::Sysmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             )
@@ -2112,6 +2128,7 @@ mod tests {
                     render_mode: RenderMode::Sysmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             )
@@ -2161,6 +2178,7 @@ mod tests {
                     render_mode: RenderMode::Sysmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             )
@@ -2192,6 +2210,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             )
@@ -2410,6 +2429,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -2697,6 +2717,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             },
             true,
         )
@@ -2973,6 +2994,7 @@ mod tests {
             render_mode: RenderMode::Gmem,
             stencil_clear_value: 0,
             stencil_flags: 0,
+            separate_stencil_attachment: None,
         };
 
         let count_opcodes = |batch: &[u8], op: CommandOpcode| -> usize {
@@ -3045,6 +3067,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             ).unwrap();
@@ -3068,6 +3091,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             ).unwrap();
@@ -3225,6 +3249,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             ).unwrap();
@@ -3249,6 +3274,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             ).unwrap();
@@ -3323,6 +3349,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: 0,
+                separate_stencil_attachment: None,
             };
             let mut plan = CommandPlan::new(2010, BackendKind::XnuAdreno, 0, flags_all);
             for load in [LoadAction::Clear, LoadAction::Load] {
@@ -3441,6 +3468,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             ).unwrap();
@@ -3464,6 +3492,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 true,
             ).unwrap();
@@ -3558,6 +3587,7 @@ mod tests {
                     render_mode: RenderMode::Sysmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 false,
             )
@@ -3637,6 +3667,7 @@ mod tests {
                     render_mode: RenderMode::Sysmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 false,
             )
@@ -3756,6 +3787,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: s_clear_store,
+                separate_stencil_attachment: None,
             },
             false,
         )
@@ -3783,6 +3815,7 @@ mod tests {
                 render_mode: RenderMode::Gmem,
                 stencil_clear_value: 0,
                 stencil_flags: s_load_store,
+                separate_stencil_attachment: None,
             },
             false,
         )
@@ -3869,6 +3902,7 @@ mod tests {
                         render_mode: mode,
                         stencil_clear_value: 0x5A,
                         stencil_flags: s_load_store,
+                        separate_stencil_attachment: None,
                     },
                     false,
                 )
@@ -3903,6 +3937,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 false,
             )
@@ -3979,6 +4014,7 @@ mod tests {
                     render_mode: RenderMode::Gmem,
                     stencil_clear_value: 0,
                     stencil_flags: 0,
+                    separate_stencil_attachment: None,
                 },
                 false,
             )

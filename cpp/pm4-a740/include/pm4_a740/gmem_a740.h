@@ -114,6 +114,15 @@ int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
                                           uint32_t render_w,
                                           uint32_t render_h);
 
+/* Extended chip-aware GMEM tile planner supporting an optional separate stencil attachment
+ * when `rp->depth_stencil.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL` is set. */
+NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+                                                     const NmRenderPassBeginPayload *rp,
+                                                     const NmRenderPassAttachmentDesc *resolve_colors,
+                                                     uint32_t resolve_mask,
+                                                     const NmRenderPassAttachmentDesc *separate_stencil,
+                                                     NmA740GmemTilePlan *out_plan);
+
 #ifdef __cplusplus
 }
 #endif

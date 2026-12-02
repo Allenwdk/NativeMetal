@@ -619,6 +619,141 @@ static inline BOOL nm_v2_is_depth_ubwc_format(uint16_t fmt) {
     return fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT;
 }
 
+// Adreno hardware has no native PVRTC1 decoder (MTLPixelFormatPVRTC_* 160..167).
+// Back PVRTC textures with RGBA8Unorm / RGBA8Unorm_sRGB while reporting the original
+// PVRTC pixelFormat, decoding blocks once on CPU at upload time (replaceRegion: /
+// copyFromBuffer:toTexture:). Zero per-frame rendering overhead.
+static inline BOOL nm_v2_is_pvrtc_mtl_format(uint64_t mtlFmt) {
+    return (mtlFmt >= 160ULL && mtlFmt <= 167ULL);
+}
+static inline MTLPixelFormat nm_v2_pvrtc_carrier_mtl_format(uint64_t mtlFmt) {
+    return (mtlFmt & 1ULL) ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
+}
+static inline bool nm_v2_pvrtc_is_2bpp(uint32_t mtlFmt) {
+    return mtlFmt == 160u || mtlFmt == 161u || mtlFmt == 164u || mtlFmt == 165u;
+}
+static inline bool nm_v2_pvrtc_has_alpha(uint32_t mtlFmt) {
+    return mtlFmt >= 164u;
+}
+static inline size_t nm_v2_pvrtc_level_bytes(uint32_t width, uint32_t height, bool twoBit) {
+    uint32_t across = 1u, down = 1u;
+    const uint32_t bw = twoBit ? 8u : 4u;
+    while (across * bw < width) across <<= 1u;
+    while (down * 4u < height) down <<= 1u;
+    return (size_t)across * (size_t)down * 8u;
+}
+struct NMV2PvrtcColor { float r, g, b, a; };
+static inline int nm_v2_pvrtc_45(int v) { return (v << 1) | (v >> 3); }
+static inline int nm_v2_pvrtc_35(int v) { return (v << 2) | (v >> 1); }
+static inline NMV2PvrtcColor nm_v2_pvrtc_color(uint32_t word, bool isB) {
+    const uint32_t w = isB ? (word >> 16) : (word & 0xFFFFu);
+    int r, g, bl, a;
+    if (w & 0x8000u) {
+        r = (int)((w >> 10) & 31u);
+        g = (int)((w >> 5) & 31u);
+        bl = isB ? (int)(w & 31u) : nm_v2_pvrtc_45((int)((w >> 1) & 15u));
+        a = 15;
+    } else {
+        r = nm_v2_pvrtc_45((int)((w >> 8) & 15u));
+        g = nm_v2_pvrtc_45((int)((w >> 4) & 15u));
+        bl = isB ? nm_v2_pvrtc_45((int)(w & 15u)) : nm_v2_pvrtc_35((int)((w >> 1) & 7u));
+        a = (int)(((w >> 12) & 7u) << 1);
+    }
+    return { r / 31.0f, g / 31.0f, bl / 31.0f, a / 15.0f };
+}
+static inline uint32_t nm_v2_pvrtc_morton(uint32_t x, uint32_t y, uint32_t across, uint32_t down) {
+    const uint32_t smaller = (across < down) ? across : down;
+    uint32_t index = 0u, shift = 0u;
+    for (uint32_t bit = 1u; bit < smaller; bit <<= 1u) {
+        if (y & bit) index |= 1u << shift;
+        shift++;
+        if (x & bit) index |= 1u << shift;
+        shift++;
+    }
+    if (across > down) index |= (x / smaller) << shift;
+    else if (down > across) index |= (y / smaller) << shift;
+    return index;
+}
+static void nm_v2_pvrtc_decode(const uint8_t *data, size_t length,
+                               uint32_t width, uint32_t height,
+                               bool twoBit, bool alpha, bool rowLinear,
+                               uint8_t *out) {
+    const int bw = twoBit ? 8 : 4;
+    const int bh = 4;
+    uint32_t across = 1u, down = 1u;
+    while (across * (uint32_t)bw < width) across <<= 1u;
+    while (down * (uint32_t)bh < height) down <<= 1u;
+    const size_t totalBlocks = (size_t)across * (size_t)down;
+    std::vector<NMV2PvrtcColor> colorA(totalBlocks), colorB(totalBlocks);
+    std::vector<uint32_t> modulation(totalBlocks), mode(totalBlocks);
+    for (uint32_t y = 0; y < down; ++y) {
+        for (uint32_t x = 0; x < across; ++x) {
+            const size_t blkIdx = rowLinear
+                ? ((size_t)y * (size_t)across + (size_t)x)
+                : (size_t)nm_v2_pvrtc_morton(x, y, across, down);
+            const size_t at = blkIdx * 8u;
+            uint32_t m = 0u, c = 0u;
+            if (at + 8u <= length) {
+                memcpy(&m, data + at, 4);
+                memcpy(&c, data + at + 4, 4);
+            }
+            const size_t i = (size_t)y * (size_t)across + (size_t)x;
+            modulation[i] = m;
+            mode[i] = c & 1u;
+            colorA[i] = nm_v2_pvrtc_color(c, false);
+            colorB[i] = nm_v2_pvrtc_color(c, true);
+        }
+    }
+    static const int fourBit[2][4] = { { 0, 3, 5, 8 }, { 0, 4, 4, 8 } };
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const int px = (int)x - bw / 2;
+            const int py = (int)y - bh / 2;
+            const int x0 = px >= 0 ? px / bw : -((bw - 1 - px) / bw);
+            const int y0 = py >= 0 ? py / bh : -((bh - 1 - py) / bh);
+            const float fx = (float)(px - x0 * bw) / (float)bw;
+            const float fy = (float)(py - y0 * bh) / (float)bh;
+            auto at = [&](int bx, int by) -> size_t {
+                const int wy = ((by % (int)down) + (int)down) % (int)down;
+                const int wx = ((bx % (int)across) + (int)across) % (int)across;
+                return (size_t)wy * (size_t)across + (size_t)wx;
+            };
+            const size_t p = at(x0, y0), q = at(x0 + 1, y0), r = at(x0, y0 + 1), t = at(x0 + 1, y0 + 1);
+            auto blend = [&](const std::vector<NMV2PvrtcColor> &c) -> NMV2PvrtcColor {
+                NMV2PvrtcColor o;
+                o.r = (c[p].r * (1.0f - fx) + c[q].r * fx) * (1.0f - fy) + (c[r].r * (1.0f - fx) + c[t].r * fx) * fy;
+                o.g = (c[p].g * (1.0f - fx) + c[q].g * fx) * (1.0f - fy) + (c[r].g * (1.0f - fx) + c[t].g * fx) * fy;
+                o.b = (c[p].b * (1.0f - fx) + c[q].b * fx) * (1.0f - fy) + (c[r].b * (1.0f - fx) + c[t].b * fx) * fy;
+                o.a = (c[p].a * (1.0f - fx) + c[q].a * fx) * (1.0f - fy) + (c[r].a * (1.0f - fx) + c[t].a * fx) * fy;
+                return o;
+            };
+            const NMV2PvrtcColor a = blend(colorA), b = blend(colorB);
+            const size_t own = ((size_t)(y / (uint32_t)bh) % down) * across + ((size_t)(x / (uint32_t)bw) % across);
+            const uint32_t m = modulation[own], tx = x % (uint32_t)bw, ty = y % (uint32_t)bh;
+            int weight = 0;
+            bool punch = false;
+            if (!twoBit) {
+                const int v = (int)((m >> (2u * (ty * 4u + tx))) & 3u);
+                weight = fourBit[mode[own]][v];
+                punch = (mode[own] != 0u) && (v == 2);
+            } else if (mode[own] == 0u) {
+                weight = ((m >> (ty * 8u + tx)) & 1u) ? 8 : 0;
+            } else {
+                auto stored = [&](uint32_t sx) -> int {
+                    return fourBit[0][(m >> (2u * ((ty * 8u + sx) / 2u))) & 3u];
+                };
+                weight = ((tx + ty) & 1u) ? ((stored((tx + 7u) % 8u) + stored((tx + 1u) % 8u)) / 2) : stored(tx);
+            }
+            const float w = (float)weight / 8.0f;
+            uint8_t *o = out + ((size_t)y * (size_t)width + (size_t)x) * 4u;
+            o[0] = (uint8_t)lrintf((a.r + (b.r - a.r) * w) * 255.0f);
+            o[1] = (uint8_t)lrintf((a.g + (b.g - a.g) * w) * 255.0f);
+            o[2] = (uint8_t)lrintf((a.b + (b.b - a.b) * w) * 255.0f);
+            o[3] = !alpha ? 255u : (punch ? 0u : (uint8_t)lrintf((a.a + (b.a - a.a) * w) * 255.0f));
+        }
+    }
+}
+
 static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
     switch (fmt) {
         case NM_FMT_R8_UINT:
@@ -7178,6 +7313,7 @@ static void nm_v2_register_spi_protocols(void);
     BOOL _hasMipLayout;
     uint16_t _nmPixelFormat;
     uint16_t _layout;
+    uint32_t _pvrtcMtlFormat; // Non-zero (160..167) for PVRTC textures backed by RGBA8Unorm(_sRGB)
     BOOL _gpuReadOnly;
     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
     BOOL _aliasable;
@@ -9909,6 +10045,25 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
         return;
     }
+    std::vector<uint8_t> pvrtcRgba;
+    if (_pvrtcMtlFormat != 0u) {
+        const bool twoBit = nm_v2_pvrtc_is_2bpp(_pvrtcMtlFormat);
+        const bool hasAlpha = nm_v2_pvrtc_has_alpha(_pvrtcMtlFormat);
+        const uint32_t decW = (uint32_t)region.size.width;
+        const uint32_t decH = (uint32_t)region.size.height;
+        const size_t srcLen = nm_v2_pvrtc_level_bytes(decW, decH, twoBit);
+        const size_t rgbaSliceBytes = (size_t)decW * (size_t)decH * 4u;
+        pvrtcRgba.resize(rgbaSliceBytes * (size_t)region.size.depth);
+        const size_t srcSliceStride = bytesPerImage ? (size_t)bytesPerImage : srcLen;
+        for (NSUInteger z = 0; z < region.size.depth; ++z) {
+            nm_v2_pvrtc_decode((const uint8_t *)pixelBytes + z * srcSliceStride, srcLen,
+                               decW, decH, twoBit, hasAlpha, false,
+                               pvrtcRgba.data() + z * rgbaSliceBytes);
+        }
+        pixelBytes = pvrtcRgba.data();
+        bytesPerRow = (NSUInteger)decW * 4u;
+        bytesPerImage = (NSUInteger)rgbaSliceBytes;
+    }
     // Compressed formats address whole 4x4 blocks: rows are block rows, x offsets are block columns.
     const uint64_t xByteOff64 = (uint64_t)(region.origin.x / bi.blockW) * (uint64_t)bi.bytesPerBlock;
     const uint64_t copyRow64 = nm_v2_row_bytes_for_width((uint64_t)region.size.width, bi);
@@ -10226,10 +10381,12 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
          (uint64_t)pixelFormat == 252ULL /* MTLPixelFormatDepth32Float */ &&
          parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
          _layout == NM_LAYOUT_TILED_6_3);
+    const BOOL isPvrtcView = (_pvrtcMtlFormat != 0u && nm_v2_is_pvrtc_mtl_format((uint64_t)pixelFormat));
     const uint16_t viewFmt = isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
-                          : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat));
+                          : (isPvrtcView ? nm_v2_map_mtl_pixel_format((uint64_t)nm_v2_pvrtc_carrier_mtl_format((uint64_t)pixelFormat))
+                                         : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat)));
     if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) {
         nm_v2_oslog_err("newTextureView:%lu -> nil (unmapped_fmt view=%u parent=%u parentMtl=%lu)",
                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt,
@@ -10428,6 +10585,7 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
     view->_nmPixelFormat = viewFmt;
     view->_layout = _layout;
+    view->_pvrtcMtlFormat = isPvrtcView ? (uint32_t)pixelFormat : 0u;
     view->_gpuReadOnly = _gpuReadOnly;
     view->_isImmutableGpuRo = _isImmutableGpuRo;
 
@@ -10912,6 +11070,19 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                               hasExplicitOffset:(BOOL)hasExplicit {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+    if (nm_v2_is_pvrtc_mtl_format((uint64_t)desc.pixelFormat)) {
+        const uint32_t pvrtcFmt = (uint32_t)desc.pixelFormat;
+        MTLTextureDescriptor *carrier = [desc copy];
+        carrier.pixelFormat = nm_v2_pvrtc_carrier_mtl_format(pvrtcFmt);
+        NMV2Texture *tex = (NMV2Texture *)[self _newHeapTextureWithDescriptor:carrier
+                                                               explicitOffset:explicitOff
+                                                            hasExplicitOffset:hasExplicit];
+        if (tex) {
+            tex->_pvrtcMtlFormat = pvrtcFmt;
+            tex->_desc.pixelFormat = (MTLPixelFormat)pvrtcFmt;
+        }
+        return tex;
+    }
     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
@@ -17669,10 +17840,11 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         if (passTextureCount < 18u) passTextures[passTextureCount++] = dtex;
     }
 
-    // Stage B Run #8: Support BOTH standalone MTLPixelFormatStencil8 (253) (RenderBox / WidgetKit /
-    // NotificationCenter / ControlCenter) AND persistent TILE6_3 Depth32Float_Stencil8 (260) in both
-    // GMEM (transient & DDR LOAD/STORE) and SYSMEM. Reject mismatched separate depth+stencil textures
-    // or non-TILE6_3 stencil DDR I/O honestly per Contract 7.
+    // Stage B Run #8 + Separate Depth/Stencil: Support standalone MTLPixelFormatStencil8 (253),
+    // combined TILE6_3 Depth32Float_Stencil8 (260), AND native separate distinct depth + stencil
+    // attachment textures via Adreno 7xx independent RB_DEPTH_BUFFER_* / RB_STENCIL_BUFFER_* planes.
+    NmV2RenderAttachmentDesc separateStencilDesc{};
+    BOOL hasSeparateStencil = NO;
     MTLRenderPassStencilAttachmentDescriptor *stencilAtt = desc.stencilAttachment;
     if (stencilAtt && stencilAtt.texture) {
         if (![stencilAtt.texture isKindOfClass:[NMV2Texture class]]) {
@@ -17754,31 +17926,81 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                 (stencilAtt.level == depthRawLevel) &&
                 (stencilAtt.slice == depthRawSlice) &&
                 (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-            if (!sameCombinedDS) {
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(
-                        NM_V2_ERR_UNSUPPORTED,
-                        @"separate distinct depth and stencil attachment textures are unsupported (requires combined Depth32Float_Stencil8)");
+            if (sameCombinedDS) {
+                const BOOL dsNeedsIo =
+                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                     sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
+                     rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+                     rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
+                if (dsNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
+                    nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 D32S8 layout=%u mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
+                                    (unsigned)depth0Tex->_layout, rp.render_mode, rp.depth_stencil.load_action,
+                                    rp.depth_stencil.store_action, sLoad, sStore);
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                               @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                    }
+                    return nil;
                 }
-                return nil;
-            }
-            const BOOL dsNeedsIo =
-                (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
-                 sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
-                 rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
-                 rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
-            if (dsNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
-                nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 D32S8 layout=%u mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
-                                (unsigned)depth0Tex->_layout, rp.render_mode, rp.depth_stencil.load_action,
-                                rp.depth_stencil.store_action, sLoad, sStore);
-                NMV2_LOCK(self) {
-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                           @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                stencil0Tex = depth0Tex;
+                stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
+            } else {
+                // Native separate distinct depth + stencil attachment textures!
+                if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
+                    stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(
+                            NM_V2_ERR_UNSUPPORTED,
+                            @"separate stencil attachment requires MTLPixelFormatStencil8, X32_Stencil8, or Depth32Float_Stencil8");
+                    }
+                    return nil;
                 }
-                return nil;
+                const BOOL dNeedsIo =
+                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                     rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+                     rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
+                if (dNeedsIo &&
+                    depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                    depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                               @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                    }
+                    return nil;
+                }
+                const BOOL sNeedsIo =
+                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                     sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE);
+                if (sNeedsIo && stex->_layout != NM_LAYOUT_TILED_6_3) {
+                    nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 separate stencil fmt=%u layout=%u mode=%u sLoad=%u sStore=%u)",
+                                    (unsigned)stex->_nmPixelFormat, (unsigned)stex->_layout,
+                                    rp.render_mode, sLoad, sStore);
+                    NMV2_LOCK(self) {
+                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                               @"separate stencil attachment DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+                    }
+                    return nil;
+                }
+                if (!explicitWidth) {
+                    const uint32_t w = (uint32_t)stex->_desc.width;
+                    derivedWidth = (derivedWidth == 0u || w < derivedWidth) ? w : derivedWidth;
+                }
+                if (!explicitHeight) {
+                    const uint32_t h = (uint32_t)stex->_desc.height;
+                    derivedHeight = (derivedHeight == 0u || h < derivedHeight) ? h : derivedHeight;
+                }
+                separateStencilDesc.token_id = stex->_res.token_id;
+                separateStencilDesc.token_generation = stex->_res.token_generation;
+                separateStencilDesc.token_kind = stex->_res.token_kind;
+                separateStencilDesc.token_flags = stex->_res.token_flags;
+                separateStencilDesc.load_action = sLoad;
+                separateStencilDesc.store_action = sStore;
+                separateStencilDesc.clear_value[0] = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
+                hasSeparateStencil = YES;
+                stencil0Tex = stex;
+                stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
+                if (passTextureCount < 18u) passTextures[passTextureCount++] = stex;
             }
-            stencil0Tex = depth0Tex;
-            stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
         } else {
             // Stencil-only pass (depthAttachment == nil): accepts STENCIL8 (253) or DEPTH32_FLOAT_STENCIL8 (260).
             if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
@@ -17915,17 +18137,18 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     }
 
     const uint32_t renderArrayLen = (uint32_t)desc.renderTargetArrayLength;
-    const int32_t rc = nm_v2_batch_begin_render_pass_mrt_ex(
-        _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+    const int32_t rc = nm_v2_batch_begin_render_pass_mrt_ex2(
+        _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
+        hasSeparateStencil ? &separateStencilDesc : nullptr);
     if (rc != NM_V2_OK) {
-        nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+        nm_v2_oslog_err("begin_render_pass_mrt_ex2 failed rc=%d %ux%u colors=%u ds=%u sepSt=%u mode=%u arr=%u",
                         rc, rp.render_width, rp.render_height, rp.color_count,
-                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
-        nm_v2_diag_logf("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rp.has_depth_stencil, (unsigned)hasSeparateStencil, rp.render_mode, renderArrayLen);
+        nm_v2_diag_logf("begin_render_pass_mrt_ex2 failed rc=%d %ux%u colors=%u ds=%u sepSt=%u mode=%u arr=%u",
                         rc, rp.render_width, rp.render_height, rp.color_count,
-                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+                        rp.has_depth_stencil, (unsigned)hasSeparateStencil, rp.render_mode, renderArrayLen);
         NMV2_LOCK(self) {
-            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass_mrt_ex failed");
+            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass_mrt_ex2 failed");
         }
         return nil;
     }
@@ -19162,6 +19385,95 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
       destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin
                options:(MTLBlitOption)options {
+    if ([sourceBuffer isKindOfClass:[NMV2Buffer class]] &&
+        [destinationTexture isKindOfClass:[NMV2Texture class]] &&
+        ((NMV2Texture *)destinationTexture)->_pvrtcMtlFormat != 0u) {
+        if (!_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+            sourceSize.depth == 0) {
+            return;
+        }
+        constexpr uint64_t kRowLinearPvrtc = 1ULL << 2;
+        const uint64_t optBits = (uint64_t)options;
+        if (optBits != 0ULL && optBits != kRowLinearPvrtc) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromBuffer:toTexture: unsupported MTLBlitOption on PVRTC texture");
+            }
+            return;
+        }
+        NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+        NMV2Texture *d = (NMV2Texture *)destinationTexture;
+        if (!s->_res.cpu_ptr || sourceOffset >= s->_res.size_bytes) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                @"copyFromBuffer:toTexture: PVRTC copy requires CPU-readable source buffer");
+            }
+            return;
+        }
+        const uint32_t pvrtcFmt = d->_pvrtcMtlFormat;
+        const bool twoBit = nm_v2_pvrtc_is_2bpp(pvrtcFmt);
+        const bool hasAlpha = nm_v2_pvrtc_has_alpha(pvrtcFmt);
+        const bool rowLinear = (optBits == kRowLinearPvrtc);
+        const uint32_t decW = (uint32_t)sourceSize.width;
+        const uint32_t decH = (uint32_t)sourceSize.height;
+        const size_t wantLen = nm_v2_pvrtc_level_bytes(decW, decH, twoBit);
+        const size_t haveLen = (size_t)(s->_res.size_bytes - sourceOffset);
+        const size_t rgbaRow = (size_t)decW * 4u;
+        const size_t rgbaSlice = rgbaRow * (size_t)decH;
+        const size_t totalRgba = rgbaSlice * (size_t)sourceSize.depth;
+        id<MTLBuffer> stageObj = [_cmdBuf->_device newBufferWithLength:(NSUInteger)totalRgba
+                                                               options:MTLResourceStorageModeShared];
+        if (![stageObj isKindOfClass:[NMV2Buffer class]] || !((NMV2Buffer *)stageObj)->_res.cpu_ptr) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
+                                                @"copyFromBuffer:toTexture: failed to allocate PVRTC RGBA8 staging buffer");
+            }
+            return;
+        }
+        NMV2Buffer *stage = (NMV2Buffer *)stageObj;
+        const size_t srcSliceStride = sourceBytesPerImage ? (size_t)sourceBytesPerImage : wantLen;
+        const uint8_t *srcBase = (const uint8_t *)s->_res.cpu_ptr + sourceOffset;
+        uint8_t *dstBase = (uint8_t *)stage->_res.cpu_ptr;
+        for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
+            const size_t zOff = z * srcSliceStride;
+            const size_t sliceHave = (zOff < haveLen) ? (haveLen - zOff) : 0u;
+            nm_v2_pvrtc_decode(srcBase + zOff, std::min(wantLen, sliceHave),
+                               decW, decH, twoBit, hasAlpha, rowLinear,
+                               dstBase + z * rgbaSlice);
+        }
+        [self _copyFromBufferImpl:stage
+                     sourceOffset:0
+                sourceBytesPerRow:(NSUInteger)rgbaRow
+              sourceBytesPerImage:(NSUInteger)rgbaSlice
+                       sourceSize:sourceSize
+                        toTexture:d
+                 destinationSlice:destinationSlice
+                 destinationLevel:destinationLevel
+                destinationOrigin:destinationOrigin
+                          options:MTLBlitOptionNone];
+        return;
+    }
+    [self _copyFromBufferImpl:sourceBuffer
+                 sourceOffset:sourceOffset
+            sourceBytesPerRow:sourceBytesPerRow
+          sourceBytesPerImage:sourceBytesPerImage
+                   sourceSize:sourceSize
+                    toTexture:destinationTexture
+             destinationSlice:destinationSlice
+             destinationLevel:destinationLevel
+            destinationOrigin:destinationOrigin
+                      options:options];
+}
+- (void)_copyFromBufferImpl:(id<MTLBuffer>)sourceBuffer
+               sourceOffset:(NSUInteger)sourceOffset
+          sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+        sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+                 sourceSize:(MTLSize)sourceSize
+                  toTexture:(id<MTLTexture>)destinationTexture
+           destinationSlice:(NSUInteger)destinationSlice
+           destinationLevel:(NSUInteger)destinationLevel
+          destinationOrigin:(MTLOrigin)destinationOrigin
+                    options:(MTLBlitOption)options {
     if (options != MTLBlitOptionNone) {
         if (_cmdBuf) {
             NMV2_LOCK(_cmdBuf) {
@@ -25174,6 +25486,18 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         sDisableUbwc = (env != nullptr && env[0] == '1');
     });
 
+    if (nm_v2_is_pvrtc_mtl_format((uint64_t)desc.pixelFormat)) {
+        const uint32_t pvrtcFmt = (uint32_t)desc.pixelFormat;
+        MTLTextureDescriptor *carrier = [desc copy];
+        carrier.pixelFormat = nm_v2_pvrtc_carrier_mtl_format(pvrtcFmt);
+        NMV2Texture *tex = (NMV2Texture *)[self newTextureWithDescriptor:carrier];
+        if (tex) {
+            tex->_pvrtcMtlFormat = pvrtcFmt;
+            tex->_desc.pixelFormat = (MTLPixelFormat)pvrtcFmt;
+        }
+        return tex;
+    }
+
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     if (fmt == NM_FMT_NONE) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
@@ -26384,6 +26708,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
     if (!desc || desc.width == 0 || desc.height == 0) {
         return MTLSizeAndAlign{ 0, 256u };
+    }
+    if (nm_v2_is_pvrtc_mtl_format((uint64_t)desc.pixelFormat)) {
+        MTLTextureDescriptor *carrier = [desc copy];
+        carrier.pixelFormat = nm_v2_pvrtc_carrier_mtl_format((uint64_t)desc.pixelFormat);
+        return [self heapTextureSizeAndAlignWithDescriptor:carrier];
     }
     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);

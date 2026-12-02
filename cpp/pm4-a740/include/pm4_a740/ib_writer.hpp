@@ -358,7 +358,8 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
 NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                                const NmRenderPassAttachmentDesc *resolve_colors,
                                                uint32_t resolve_mask,
-                                               bool raster_order_feedback = false);
+                                               bool raster_order_feedback = false,
+                                               const NmRenderPassAttachmentDesc *separate_stencil = nullptr);
 NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
 NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &src_msaa,
@@ -395,7 +396,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
                                      const NmRenderPassBeginPayload &rp,
                                      const NmA740GmemTilePlan &plan,
                                      bool raster_order_feedback = false,
-                                     bool skip_ccu_setup = false);
+                                     bool skip_ccu_setup = false,
+                                     const NmRenderPassAttachmentDesc *separate_stencil = nullptr);
 NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   const NmRenderPassBeginPayload &rp,
                                   const NmA740GmemTilePlan &plan,
@@ -405,7 +407,8 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   uint32_t fb_fetch_desc_off = 0u,
                                   uint32_t fb_fetch_tex_count = 0u,
                                   bool emit_fb_fetch_load = true,
-                                  const NmA740GmemClipRect *clip = nullptr);
+                                  const NmA740GmemClipRect *clip = nullptr,
+                                  const NmRenderPassAttachmentDesc *separate_stencil = nullptr);
 NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
                                 const NmRenderPassBeginPayload &rp,
                                 const NmA740GmemTilePlan &plan,
@@ -418,7 +421,8 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmA740GmemTilePlan &plan,
                                     const NmRenderPassAttachmentDesc *resolve_colors,
                                     uint32_t resolve_mask,
-                                    const NmA740GmemClipRect *clip = nullptr);
+                                    const NmA740GmemClipRect *clip = nullptr,
+                                    const NmRenderPassAttachmentDesc *separate_stencil = nullptr);
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,

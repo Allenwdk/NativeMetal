@@ -20,13 +20,16 @@ pub struct RenderPassAttachment {
 pub struct RenderPassDescriptor {
     pub color_attachments: Vec<RenderPassAttachment>,
     pub depth_stencil_attachment: Option<RenderPassAttachment>,
+    /// Optional distinct stencil attachment paired with `depth_stencil_attachment`
+    /// (e.g. `Depth32Float`/`Depth16Unorm` depth + separate `Stencil8` texture).
+    pub separate_stencil_attachment: Option<RenderPassAttachment>,
     pub render_width: u32,
     pub render_height: u32,
     pub sample_count: u32,
     pub render_mode: RenderMode,
     pub stencil_clear_value: u32,
     /// Optional `attachment_flags::*` encoding explicit stencil load/store actions for
-    /// combined `Depth32FloatStencil8` attachments (0 = inherit depth load/store actions).
+    /// combined `Depth32FloatStencil8` or separate stencil attachments (0 = inherit).
     pub stencil_flags: u32,
 }
 
@@ -47,6 +50,7 @@ impl RenderPassDescriptor {
                 clear_value: clear_rgba_u32,
             }],
             depth_stencil_attachment: None,
+            separate_stencil_attachment: None,
             render_width: width,
             render_height: height,
             sample_count: 1,
