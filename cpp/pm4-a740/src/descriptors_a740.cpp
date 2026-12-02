@@ -35,14 +35,10 @@ bool is_bc_compressed_format(uint16_t fmt) {
     }
 }
 
+void tex_format_block_dims(uint16_t fmt, uint32_t &bw, uint32_t &bh);
+
 void tex_format_block_dim(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
-    if (is_bc_compressed_format(fmt)) {
-        bw_out = 4u;
-        bh_out = 4u;
-    } else {
-        bw_out = 1u;
-        bh_out = 1u;
-    }
+    tex_format_block_dims(fmt, bw_out, bh_out);
 }
 
 bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
@@ -276,6 +272,81 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
             hw_fmt = FMT6_BPTC;
             srgb = true;
             return true;
+        case NM_FMT_EAC_R11_UNORM:
+            hw_fmt = FMT6_ETC2_R11_UNORM;
+            return true;
+        case NM_FMT_EAC_R11_SNORM:
+            hw_fmt = FMT6_ETC2_R11_SNORM;
+            return true;
+        case NM_FMT_EAC_RG11_UNORM:
+            hw_fmt = FMT6_ETC2_RG11_UNORM;
+            return true;
+        case NM_FMT_EAC_RG11_SNORM:
+            hw_fmt = FMT6_ETC2_RG11_SNORM;
+            return true;
+        case NM_FMT_EAC_RGBA8:
+            hw_fmt = FMT6_ETC2_RGBA8;
+            return true;
+        case NM_FMT_EAC_RGBA8_SRGB:
+            hw_fmt = FMT6_ETC2_RGBA8;
+            srgb = true;
+            return true;
+        case NM_FMT_ETC2_RGB8:
+            hw_fmt = FMT6_ETC2_RGB8;
+            return true;
+        case NM_FMT_ETC2_RGB8_SRGB:
+            hw_fmt = FMT6_ETC2_RGB8;
+            srgb = true;
+            return true;
+        case NM_FMT_ETC2_RGB8A1:
+            hw_fmt = FMT6_ETC2_RGB8A1;
+            return true;
+        case NM_FMT_ETC2_RGB8A1_SRGB:
+            hw_fmt = FMT6_ETC2_RGB8A1;
+            srgb = true;
+            return true;
+        case NM_FMT_ASTC_4X4_SRGB:   hw_fmt = FMT6_ASTC_4x4;   srgb = true; return true;
+        case NM_FMT_ASTC_5X4_SRGB:   hw_fmt = FMT6_ASTC_5x4;   srgb = true; return true;
+        case NM_FMT_ASTC_5X5_SRGB:   hw_fmt = FMT6_ASTC_5x5;   srgb = true; return true;
+        case NM_FMT_ASTC_6X5_SRGB:   hw_fmt = FMT6_ASTC_6x5;   srgb = true; return true;
+        case NM_FMT_ASTC_6X6_SRGB:   hw_fmt = FMT6_ASTC_6x6;   srgb = true; return true;
+        case NM_FMT_ASTC_8X5_SRGB:   hw_fmt = FMT6_ASTC_8x5;   srgb = true; return true;
+        case NM_FMT_ASTC_8X6_SRGB:   hw_fmt = FMT6_ASTC_8x6;   srgb = true; return true;
+        case NM_FMT_ASTC_8X8_SRGB:   hw_fmt = FMT6_ASTC_8x8;   srgb = true; return true;
+        case NM_FMT_ASTC_10X5_SRGB:  hw_fmt = FMT6_ASTC_10x5;  srgb = true; return true;
+        case NM_FMT_ASTC_10X6_SRGB:  hw_fmt = FMT6_ASTC_10x6;  srgb = true; return true;
+        case NM_FMT_ASTC_10X8_SRGB:  hw_fmt = FMT6_ASTC_10x8;  srgb = true; return true;
+        case NM_FMT_ASTC_10X10_SRGB: hw_fmt = FMT6_ASTC_10x10; srgb = true; return true;
+        case NM_FMT_ASTC_12X10_SRGB: hw_fmt = FMT6_ASTC_12x10; srgb = true; return true;
+        case NM_FMT_ASTC_12X12_SRGB: hw_fmt = FMT6_ASTC_12x12; srgb = true; return true;
+        case NM_FMT_ASTC_4X4_LDR:
+        case NM_FMT_ASTC_4X4_HDR:    hw_fmt = FMT6_ASTC_4x4;   return true;
+        case NM_FMT_ASTC_5X4_LDR:
+        case NM_FMT_ASTC_5X4_HDR:    hw_fmt = FMT6_ASTC_5x4;   return true;
+        case NM_FMT_ASTC_5X5_LDR:
+        case NM_FMT_ASTC_5X5_HDR:    hw_fmt = FMT6_ASTC_5x5;   return true;
+        case NM_FMT_ASTC_6X5_LDR:
+        case NM_FMT_ASTC_6X5_HDR:    hw_fmt = FMT6_ASTC_6x5;   return true;
+        case NM_FMT_ASTC_6X6_LDR:
+        case NM_FMT_ASTC_6X6_HDR:    hw_fmt = FMT6_ASTC_6x6;   return true;
+        case NM_FMT_ASTC_8X5_LDR:
+        case NM_FMT_ASTC_8X5_HDR:    hw_fmt = FMT6_ASTC_8x5;   return true;
+        case NM_FMT_ASTC_8X6_LDR:
+        case NM_FMT_ASTC_8X6_HDR:    hw_fmt = FMT6_ASTC_8x6;   return true;
+        case NM_FMT_ASTC_8X8_LDR:
+        case NM_FMT_ASTC_8X8_HDR:    hw_fmt = FMT6_ASTC_8x8;   return true;
+        case NM_FMT_ASTC_10X5_LDR:
+        case NM_FMT_ASTC_10X5_HDR:   hw_fmt = FMT6_ASTC_10x5;  return true;
+        case NM_FMT_ASTC_10X6_LDR:
+        case NM_FMT_ASTC_10X6_HDR:   hw_fmt = FMT6_ASTC_10x6;  return true;
+        case NM_FMT_ASTC_10X8_LDR:
+        case NM_FMT_ASTC_10X8_HDR:   hw_fmt = FMT6_ASTC_10x8;  return true;
+        case NM_FMT_ASTC_10X10_LDR:
+        case NM_FMT_ASTC_10X10_HDR:  hw_fmt = FMT6_ASTC_10x10; return true;
+        case NM_FMT_ASTC_12X10_LDR:
+        case NM_FMT_ASTC_12X10_HDR:  hw_fmt = FMT6_ASTC_12x10; return true;
+        case NM_FMT_ASTC_12X12_LDR:
+        case NM_FMT_ASTC_12X12_HDR:  hw_fmt = FMT6_ASTC_12x12; return true;
         case NM_FMT_GBGR422:
             hw_fmt = FMT6_R8G8R8B8_422_UNORM;
             return true;
@@ -405,7 +476,7 @@ uint32_t tex_format_cpp(uint16_t fmt) {
     }
 }
 
-bool is_bc_tex_format(uint16_t fmt) {
+void tex_format_block_dims(uint16_t fmt, uint32_t &bw, uint32_t &bh) {
     switch (fmt) {
         case NM_FMT_BC1_RGBA:
         case NM_FMT_BC1_RGBA_SRGB:
@@ -421,9 +492,59 @@ bool is_bc_tex_format(uint16_t fmt) {
         case NM_FMT_BC6H_RGB_UFLOAT:
         case NM_FMT_BC7_RGBA_UNORM:
         case NM_FMT_BC7_RGBA_UNORM_SRGB:
-            return true;
-        default:
-            return false;
+        case NM_FMT_EAC_R11_UNORM:
+        case NM_FMT_EAC_R11_SNORM:
+        case NM_FMT_EAC_RG11_UNORM:
+        case NM_FMT_EAC_RG11_SNORM:
+        case NM_FMT_EAC_RGBA8:
+        case NM_FMT_EAC_RGBA8_SRGB:
+        case NM_FMT_ETC2_RGB8:
+        case NM_FMT_ETC2_RGB8_SRGB:
+        case NM_FMT_ETC2_RGB8A1:
+        case NM_FMT_ETC2_RGB8A1_SRGB:
+        case NM_FMT_ASTC_4X4_SRGB:
+        case NM_FMT_ASTC_4X4_LDR:
+        case NM_FMT_ASTC_4X4_HDR:    bw = 4u;  bh = 4u;  return;
+        case NM_FMT_ASTC_5X4_SRGB:
+        case NM_FMT_ASTC_5X4_LDR:
+        case NM_FMT_ASTC_5X4_HDR:    bw = 5u;  bh = 4u;  return;
+        case NM_FMT_ASTC_5X5_SRGB:
+        case NM_FMT_ASTC_5X5_LDR:
+        case NM_FMT_ASTC_5X5_HDR:    bw = 5u;  bh = 5u;  return;
+        case NM_FMT_ASTC_6X5_SRGB:
+        case NM_FMT_ASTC_6X5_LDR:
+        case NM_FMT_ASTC_6X5_HDR:    bw = 6u;  bh = 5u;  return;
+        case NM_FMT_ASTC_6X6_SRGB:
+        case NM_FMT_ASTC_6X6_LDR:
+        case NM_FMT_ASTC_6X6_HDR:    bw = 6u;  bh = 6u;  return;
+        case NM_FMT_ASTC_8X5_SRGB:
+        case NM_FMT_ASTC_8X5_LDR:
+        case NM_FMT_ASTC_8X5_HDR:    bw = 8u;  bh = 5u;  return;
+        case NM_FMT_ASTC_8X6_SRGB:
+        case NM_FMT_ASTC_8X6_LDR:
+        case NM_FMT_ASTC_8X6_HDR:    bw = 8u;  bh = 6u;  return;
+        case NM_FMT_ASTC_8X8_SRGB:
+        case NM_FMT_ASTC_8X8_LDR:
+        case NM_FMT_ASTC_8X8_HDR:    bw = 8u;  bh = 8u;  return;
+        case NM_FMT_ASTC_10X5_SRGB:
+        case NM_FMT_ASTC_10X5_LDR:
+        case NM_FMT_ASTC_10X5_HDR:   bw = 10u; bh = 5u;  return;
+        case NM_FMT_ASTC_10X6_SRGB:
+        case NM_FMT_ASTC_10X6_LDR:
+        case NM_FMT_ASTC_10X6_HDR:   bw = 10u; bh = 6u;  return;
+        case NM_FMT_ASTC_10X8_SRGB:
+        case NM_FMT_ASTC_10X8_LDR:
+        case NM_FMT_ASTC_10X8_HDR:   bw = 10u; bh = 8u;  return;
+        case NM_FMT_ASTC_10X10_SRGB:
+        case NM_FMT_ASTC_10X10_LDR:
+        case NM_FMT_ASTC_10X10_HDR:  bw = 10u; bh = 10u; return;
+        case NM_FMT_ASTC_12X10_SRGB:
+        case NM_FMT_ASTC_12X10_LDR:
+        case NM_FMT_ASTC_12X10_HDR:  bw = 12u; bh = 10u; return;
+        case NM_FMT_ASTC_12X12_SRGB:
+        case NM_FMT_ASTC_12X12_LDR:
+        case NM_FMT_ASTC_12X12_HDR:  bw = 12u; bh = 12u; return;
+        default:                     bw = 1u;  bh = 1u;  return;
     }
 }
 
@@ -433,6 +554,12 @@ uint32_t tex_format_block_bytes(uint16_t fmt) {
         case NM_FMT_BC1_RGBA_SRGB:
         case NM_FMT_BC4_R_UNORM:
         case NM_FMT_BC4_R_SNORM:
+        case NM_FMT_EAC_R11_UNORM:
+        case NM_FMT_EAC_R11_SNORM:
+        case NM_FMT_ETC2_RGB8:
+        case NM_FMT_ETC2_RGB8_SRGB:
+        case NM_FMT_ETC2_RGB8A1:
+        case NM_FMT_ETC2_RGB8A1_SRGB:
             return 8u;
         case NM_FMT_BC2_RGBA:
         case NM_FMT_BC2_RGBA_SRGB:
@@ -444,6 +571,52 @@ uint32_t tex_format_block_bytes(uint16_t fmt) {
         case NM_FMT_BC6H_RGB_UFLOAT:
         case NM_FMT_BC7_RGBA_UNORM:
         case NM_FMT_BC7_RGBA_UNORM_SRGB:
+        case NM_FMT_EAC_RG11_UNORM:
+        case NM_FMT_EAC_RG11_SNORM:
+        case NM_FMT_EAC_RGBA8:
+        case NM_FMT_EAC_RGBA8_SRGB:
+        case NM_FMT_ASTC_4X4_SRGB:
+        case NM_FMT_ASTC_5X4_SRGB:
+        case NM_FMT_ASTC_5X5_SRGB:
+        case NM_FMT_ASTC_6X5_SRGB:
+        case NM_FMT_ASTC_6X6_SRGB:
+        case NM_FMT_ASTC_8X5_SRGB:
+        case NM_FMT_ASTC_8X6_SRGB:
+        case NM_FMT_ASTC_8X8_SRGB:
+        case NM_FMT_ASTC_10X5_SRGB:
+        case NM_FMT_ASTC_10X6_SRGB:
+        case NM_FMT_ASTC_10X8_SRGB:
+        case NM_FMT_ASTC_10X10_SRGB:
+        case NM_FMT_ASTC_12X10_SRGB:
+        case NM_FMT_ASTC_12X12_SRGB:
+        case NM_FMT_ASTC_4X4_LDR:
+        case NM_FMT_ASTC_5X4_LDR:
+        case NM_FMT_ASTC_5X5_LDR:
+        case NM_FMT_ASTC_6X5_LDR:
+        case NM_FMT_ASTC_6X6_LDR:
+        case NM_FMT_ASTC_8X5_LDR:
+        case NM_FMT_ASTC_8X6_LDR:
+        case NM_FMT_ASTC_8X8_LDR:
+        case NM_FMT_ASTC_10X5_LDR:
+        case NM_FMT_ASTC_10X6_LDR:
+        case NM_FMT_ASTC_10X8_LDR:
+        case NM_FMT_ASTC_10X10_LDR:
+        case NM_FMT_ASTC_12X10_LDR:
+        case NM_FMT_ASTC_12X12_LDR:
+        case NM_FMT_ASTC_4X4_HDR:
+        case NM_FMT_ASTC_5X4_HDR:
+        case NM_FMT_ASTC_5X5_HDR:
+        case NM_FMT_ASTC_6X5_HDR:
+        case NM_FMT_ASTC_6X6_HDR:
+        case NM_FMT_ASTC_8X5_HDR:
+        case NM_FMT_ASTC_8X6_HDR:
+        case NM_FMT_ASTC_8X8_HDR:
+        case NM_FMT_ASTC_10X5_HDR:
+        case NM_FMT_ASTC_10X6_HDR:
+        case NM_FMT_ASTC_10X8_HDR:
+        case NM_FMT_ASTC_10X10_HDR:
+        case NM_FMT_ASTC_12X10_HDR:
+        case NM_FMT_ASTC_12X12_HDR:
             return 16u;
         default:
             return tex_format_cpp(fmt);
@@ -501,6 +674,12 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
         case NM_FMT_BC5_RG_SNORM:
         case NM_FMT_BC6H_RGB_FLOAT:
         case NM_FMT_BC6H_RGB_UFLOAT:
+        case NM_FMT_EAC_R11_UNORM:
+        case NM_FMT_EAC_R11_SNORM:
+        case NM_FMT_EAC_RG11_UNORM:
+        case NM_FMT_EAC_RG11_SNORM:
+        case NM_FMT_ETC2_RGB8:
+        case NM_FMT_ETC2_RGB8_SRGB:
             base[3] = A6XX_TEX_ONE;
             break;
         case NM_FMT_GBGR422:
@@ -810,10 +989,10 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     }
     uint32_t bw = 1u, bh = 1u;
     tex_format_block_dim(params->pixel_format, bw, bh);
-    if (is_bc) {
+    if (is_bc || bw > 1u || bh > 1u) {
         const uint64_t min_row =
             static_cast<uint64_t>((params->width + bw - 1u) / bw) *
-            static_cast<uint64_t>(tex_format_cpp(params->pixel_format));
+            static_cast<uint64_t>(tex_format_block_bytes(params->pixel_format));
         if (params->stride_bytes < min_row) {
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
         }
@@ -993,9 +1172,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
     if (params->tex_type == NM_A740_TEX_3D) {
         // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
         // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
-        const bool is_bc = is_bc_tex_format(params->pixel_format);
-        const uint32_t bw = is_bc ? 4u : 1u;
-        const uint32_t bh = is_bc ? 4u : 1u;
+        const uint32_t bw = desc_bw;
+        const uint32_t bh = desc_bh;
         const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
         uint64_t slice0 = array_pitch;
         uint64_t min_3d_layer_size = 0;

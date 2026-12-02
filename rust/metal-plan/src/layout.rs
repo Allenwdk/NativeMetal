@@ -1254,30 +1254,29 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
 /// - `BC2` / `BC3` / `BC5` / `BC6H` / `BC7`: `(4, 4, 16)`
 /// - `None`, multi-plane YCbCr, or unknown formats: `(0, 0, 0)`.
 pub const fn format_block_info(pixel_format: u16) -> (u32, u32, u32) {
-    if pixel_format == PixelFormat::Bc1Rgba as u16
-        || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc4RUnorm as u16
-        || pixel_format == PixelFormat::Bc4RSnorm as u16
-    {
-        (4, 4, 8)
-    } else if pixel_format == PixelFormat::Bc2Rgba as u16
-        || pixel_format == PixelFormat::Bc2RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc3Rgba as u16
-        || pixel_format == PixelFormat::Bc3RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc5RgUnorm as u16
-        || pixel_format == PixelFormat::Bc5RgSnorm as u16
-        || pixel_format == PixelFormat::Bc6hRgbFloat as u16
-        || pixel_format == PixelFormat::Bc6hRgbUfloat as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnorm as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnormSrgb as u16
-    {
-        (4, 4, 16)
-    } else {
-        let bpp = bytes_per_pixel(pixel_format);
-        if bpp > 0 {
-            (1, 1, bpp)
-        } else {
-            (0, 0, 0)
+    match pixel_format {
+        130 | 131 | 140 | 141 | 170 | 172 | 180..=183 => (4, 4, 8),
+        132..=135 | 142 | 143 | 150..=153 | 174 | 176 | 178 | 179 | 186 | 204 | 222 => (4, 4, 16),
+        187 | 205 | 223 => (5, 4, 16),
+        188 | 206 | 224 => (5, 5, 16),
+        189 | 207 | 225 => (6, 5, 16),
+        190 | 208 | 226 => (6, 6, 16),
+        192 | 210 | 228 => (8, 5, 16),
+        193 | 211 | 229 => (8, 6, 16),
+        194 | 212 | 230 => (8, 8, 16),
+        195 | 213 | 231 => (10, 5, 16),
+        196 | 214 | 232 => (10, 6, 16),
+        197 | 215 | 233 => (10, 8, 16),
+        198 | 216 | 234 => (10, 10, 16),
+        199 | 217 | 235 => (12, 10, 16),
+        200 | 218 | 236 => (12, 12, 16),
+        _ => {
+            let bpp = bytes_per_pixel(pixel_format);
+            if bpp > 0 {
+                (1, 1, bpp)
+            } else {
+                (0, 0, 0)
+            }
         }
     }
 }

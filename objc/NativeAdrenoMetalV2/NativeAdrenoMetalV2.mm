@@ -18825,6 +18825,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         const uint32_t bw = nm_v2_block_width(sFmtFast);
         const uint32_t bh = nm_v2_block_height(sFmtFast);
         if (srcOk && dstOk && bpp > 0 && bpp == nm_v2_block_size_bytes(dFmtFast) &&
+            bw == nm_v2_block_width(dFmtFast) && bh == nm_v2_block_height(dFmtFast) &&
             srcOff < s->_res.size_bytes && dstOff < d->_res.size_bytes) {
             const uint64_t copyBx = ((uint64_t)sourceSize.width + bw - 1u) / bw;
             const uint64_t copyBy = ((uint64_t)sourceSize.height + bh - 1u) / bh;
@@ -24202,7 +24203,25 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
-    return (featureSet >= 10000 && featureSet <= 10005);
+    // MTLFeatureSet_iOS_GPUFamily1_v1 (0) through iOS_GPUFamily5_v1 (16) map directly to
+    // MTLGPUFamilyApple1..Apple5 so iOS/Unity/game runtimes see the unified-memory mobile GPU family.
+    static const uint8_t kIosFamilies[] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
+    if (featureSet < sizeof(kIosFamilies)) {
+        return [self supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + kIosFamilies[featureSet] - 1)];
+    }
+    if (featureSet == 10002) {
+        return [self readWriteTextureSupport] >= MTLReadWriteTextureTier2;
+    }
+    if (featureSet >= 10000 && featureSet <= 10004) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        return [self supportsFamily:MTLGPUFamilyMac1];
+#pragma clang diagnostic pop
+    }
+    if (featureSet == 10005) {
+        return [self supportsFamily:MTLGPUFamilyMac2];
+    }
+    return NO;
 }
 - (BOOL)deviceSupportsFeatureSet:(NSUInteger)featureSet {
     return [self supportsFeatureSet:featureSet];
@@ -24320,6 +24339,8 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)supportsProgrammableSamplePositions { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
@@ -24337,8 +24358,8 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 - (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsBCTextureCompression { return YES; }
 - (BOOL)isBCTextureCompressionSupported { return YES; }
-- (BOOL)supportsASTCTextureCompression { return NO; }
-- (BOOL)isASTCPixelFormatsSupported { return NO; }
+- (BOOL)supportsASTCTextureCompression { return YES; }
+- (BOOL)isASTCPixelFormatsSupported { return YES; }
 - (BOOL)supportsMeshShaders { return NO; }
 - (BOOL)supportsTileShaders { return NO; }
 - (BOOL)supportsImageBlocks { return NO; }
@@ -24539,6 +24560,9 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     switch (gpuFamily) {
+        case MTLGPUFamilyApple1:
+        case MTLGPUFamilyApple2:
+        case MTLGPUFamilyApple3:
         case MTLGPUFamilyCommon1:
         case MTLGPUFamilyCommon2:
         case MTLGPUFamilyCommon3:
@@ -24550,7 +24574,7 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
         case MTLGPUFamilyMetal3:
             return YES;
         default:
-            // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.
+            // Honest capability reporting: do NOT claim unsupported Apple4+ imageblock/tile shader families.
             return NO;
     }
 }
