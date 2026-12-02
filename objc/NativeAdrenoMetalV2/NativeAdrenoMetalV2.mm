@@ -18,7 +18,9 @@
 #include <mach/thread_policy.h>
 #include <ptrauth.h>
 #include <sys/sysctl.h>
+#include "UkeFramePacing.h"
 #endif
+#include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -373,6 +375,24 @@ static BOOL nm_v2_use_realtime_executors(void) {
 #endif
 
 #if NM_V2_HAS_AIR_CACHE
+#if TARGET_OS_IOS
+static bool nm_v2_is_backboard(void);
+static bool nm_v2_boot_arg(const char *argument);
+static constexpr const char *kNMV2SystemAirWriter = "/private/var/mobile/Library/Caches/org.unixnu.metal";
+static constexpr const char *kNMV2SystemAirMount = "/System/Library/Extensions/NativeAdrenoMetal.cache";
+static constexpr uid_t kNMV2SystemAirOwner = 501;
+#else
+static constexpr const char *kNMV2SystemAirWriter = "/private/var/tmp/NativeAdrenoMetal.cache";
+static constexpr const char *kNMV2SystemAirMount = "/Library/GPUBundles/NativeAdrenoMetal.cache";
+static constexpr uid_t kNMV2SystemAirOwner = 88;
+#endif
+
+static bool nm_v2_air_cache_directory(const char *path) {
+    struct stat st{};
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+           (st.st_uid == 0 || st.st_uid == kNMV2SystemAirOwner) && !(st.st_mode & 0022);
+}
+
 static const char *nm_v2_air_cache_dir(void) {
     static char sCacheDir[1024] = {0};
     static BOOL sCacheEnabled = NO;
@@ -414,34 +434,22 @@ static const char *nm_v2_air_cache_dir(void) {
             return;
         }
 
-        // _windowserver (uid 88) owns /private/var/tmp/NativeAdrenoMetal.cache (mounted read-only
-        // at /Library/GPUBundles/NativeAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
-        // Publish WindowServer's compiled IR3 shaders into air-v3 so every sandboxed client
-        // (WebKit.GPU, Safari, Finder, iconservicesagent) gets instant cross-process cache hits.
+        // The board creates the writer root and mounts it read-only for clients.
         const uid_t euid = geteuid();
-        if ((euid == 88u || euid == 0u) &&
-            access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {
-            NSString *sysWrite = @"/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
-            BOOL isD = NO;
-            BOOL okSys = NO;
-            if ([fm fileExistsAtPath:sysWrite isDirectory:&isD]) {
-                okSys = isD && (access(sysWrite.fileSystemRepresentation, W_OK | X_OK) == 0);
-            } else {
-                NSError *mkErr = nil;
-                okSys = [fm createDirectoryAtPath:sysWrite
-                      withIntermediateDirectories:YES
-                                       attributes:@{NSFilePosixPermissions: @0755}
-                                            error:&mkErr] &&
-                        (access(sysWrite.fileSystemRepresentation, W_OK | X_OK) == 0);
-            }
-            if (okSys) {
-                const char *utf8 = sysWrite.fileSystemRepresentation;
-                const size_t len = utf8 ? strlen(utf8) : 0u;
-                if (len > 0 && len < sizeof(sCacheDir)) {
-                    memcpy(sCacheDir, utf8, len + 1u);
-                    sCacheEnabled = YES;
-                    return;
-                }
+#if TARGET_OS_IOS
+        const bool publisher = euid == kNMV2SystemAirOwner && nm_v2_is_backboard() &&
+                               !nm_v2_boot_arg("gpu-prime-system=0");
+#else
+        constexpr bool publisher = true;
+#endif
+        if (publisher && (euid == kNMV2SystemAirOwner || euid == 0) &&
+            nm_v2_air_cache_directory(kNMV2SystemAirWriter)) {
+            const std::string dir = std::string(kNMV2SystemAirWriter) + "/air-v3";
+            if (mkdir(dir.c_str(), 0755) == 0) (void)chmod(dir.c_str(), 0755);
+            if (nm_v2_air_cache_directory(dir.c_str()) && access(dir.c_str(), W_OK | X_OK) == 0) {
+                memcpy(sCacheDir, dir.c_str(), dir.size() + 1);
+                sCacheEnabled = YES;
+                return;
             }
         }
 
@@ -499,22 +507,19 @@ static const char *nm_v2_air_cache_dir(void) {
     return sCacheEnabled ? sCacheDir : nullptr;
 }
 
-// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3)
-// populated by _windowserver and readable inside every graphics sandbox (including WebKit.GPU & Safari).
-static const char *nm_v2_system_air_cache_dir(void) {
+static const char *nm_v2_system_air_cache_mount(void) {
     static std::atomic<int> sState{0}; // 0=unchecked, 1=available, -1=disabled
     const int cur = sState.load(std::memory_order_acquire);
-    if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    if (cur == 1) return kNMV2SystemAirMount;
     if (cur == -1) return nullptr;
     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
     if (disableEnv && disableEnv[0] == '1') {
         sState.store(-1, std::memory_order_release);
         return nullptr;
     }
-    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
-    if (access(kSysCachePath, R_OK | X_OK) == 0) {
+    if (access(kNMV2SystemAirMount, R_OK | X_OK) == 0) {
         sState.store(1, std::memory_order_release);
-        return kSysCachePath;
+        return kNMV2SystemAirMount;
     }
     return nullptr;
 }
@@ -1086,6 +1091,92 @@ static bool nm_v2_boot_arg(const char *argument) {
         if ((p == args || p[-1] == ' ') && (p[argumentLength] == '\0' || p[argumentLength] == ' ')) return true;
     }
     return false;
+}
+
+@interface NMV2DisplayPacing : NSObject {
+@public
+    std::atomic<uint64_t> began;
+    std::atomic<uint64_t> asked;
+}
+@end
+@implementation NMV2DisplayPacing
+@end
+
+static NMV2DisplayPacing *nm_v2_display_pacing(id display) {
+    static const char key = 0;
+    auto *state = (NMV2DisplayPacing *)objc_getAssociatedObject(display, &key);
+    if (!state) @synchronized (display) {
+        state = (NMV2DisplayPacing *)objc_getAssociatedObject(display, &key);
+        if (!state) {
+            state = [NMV2DisplayPacing new];
+            state->began.store(0, std::memory_order_relaxed);
+            state->asked.store(0, std::memory_order_relaxed);
+            objc_setAssociatedObject(display, &key, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    return state;
+}
+
+static double nm_v2_host_seconds(uint64_t ticks) {
+    static const double secondsPerTick = [] {
+        mach_timebase_info_data_t base{};
+        mach_timebase_info(&base);
+        return static_cast<double>(base.numer) / base.denom * 1e-9;
+    }();
+    return ticks * secondsPerTick;
+}
+
+static void nm_v2_configure_uke_pacing() {
+    if (!nm_v2_boot_arg("ca-triple-buffer=0")) {
+        constexpr const char *option = "CA_FORCE_TRIPLE_BUFFERED_LATENCY";
+        auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+        auto optionName = reinterpret_cast<const char *(*)(unsigned)>(
+            dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+        setenv(option, "1", 1);
+        for (unsigned index = 0; optionName && setOption && index < 1024; ++index) {
+            const char *name = optionName(index);
+            if (!name) break;
+            if (!strcmp(name, option)) {
+                setOption(index, true);
+                break;
+            }
+        }
+    }
+    if (nm_v2_boot_arg("ca-free-wakeup=0")) return;
+
+    Class display = objc_getClass("CAWindowServerDisplay");
+    const SEL wakeSel = sel_registerName("nextWakeupTime");
+    const SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
+    Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
+    Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
+    if (!wake || !begin || !uke_frame_pacing::supported(method_getTypeEncoding(wake),
+                                                       method_getTypeEncoding(begin))) return;
+
+    constexpr double refresh = 1.0 / 120.0;
+    const auto beginUpdate = reinterpret_cast<void (*)(id, SEL, void *, bool)>(method_getImplementation(begin));
+    const auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
+    method_setImplementation(begin, imp_implementationWithBlock(^(id self, void *update, bool software) {
+        auto *state = nm_v2_display_pacing(self);
+        const uint64_t now = mach_absolute_time();
+        const uint64_t asked = state->asked.load(std::memory_order_relaxed);
+        const bool recent = asked && now >= asked && nm_v2_host_seconds(now - asked) < 0.003;
+        state->began.store(recent ? asked : now, std::memory_order_relaxed);
+        beginUpdate(self, beginSel, update, software);
+    }));
+    method_setImplementation(wake, imp_implementationWithBlock(^double(id self) {
+        const double grid = wakeGrid(self, wakeSel);
+        auto *state = nm_v2_display_pacing(self);
+        const uint64_t now = mach_absolute_time();
+        state->asked.store(now, std::memory_order_relaxed);
+        return uke_frame_pacing::nextWakeup(grid, nm_v2_host_seconds(now),
+            nm_v2_host_seconds(state->began.load(std::memory_order_relaxed)), refresh);
+    }));
+}
+
+__attribute__((constructor)) static void nm_v2_configure_uke_compositor() {
+    // Honor process-local overrides from the client of Core Image.
+    setenv("CI_ENABLE_MPS", nm_v2_boot_arg("ci-mps=1") ? "1" : "0", 0);
+    if (nm_v2_is_backboard()) nm_v2_configure_uke_pacing();
 }
 
 static void nm_v2_configure_uke_framebuffer(void) {
@@ -11699,7 +11790,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
 #if NM_V2_HAS_AIR_CACHE
         const char *cacheDir = nm_v2_air_cache_dir();
-        const char *sysCacheDir = nm_v2_system_air_cache_dir();
+        const char *sysCacheMount = nm_v2_system_air_cache_mount();
         const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
         const bool captureDebug =
             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
@@ -11707,7 +11798,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         bool haveKey = false;
         bool cacheHit = false;
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-        if (!captureDebug && (cacheDir || sysCacheDir || seedDir)) {
+        if (!captureDebug && (cacheDir || sysCacheMount || seedDir)) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
@@ -11718,8 +11809,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 cacheHit = true;
             }
         }
-        if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {
-            if (nm_air_cache_load(sysCacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+        if (!cacheHit && haveKey && sysCacheMount) {
+            if (nm_air_cache_load_system(sysCacheMount, kNMV2SystemAirOwner, cacheChipId,
+                                         &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
             }

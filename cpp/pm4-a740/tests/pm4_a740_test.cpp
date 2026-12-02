@@ -5707,7 +5707,7 @@ void test_audit_v6_pass_a_regressions() {
         bind_cs.inline_args[1] = 8u;
         bind_cs.inline_args[2] = 6u;
         bind_cs.inline_args[3] = 0u;
-        bind_cs.inline_args[4] = 2u;
+        bind_cs.inline_args[4] = 64u; // IR3's maximum fits SP_CS_CNTL_0's seven bits.
 
         // 3a. Negative: 12B tail at offset 4084 WITHOUT scratch_va -> honest error!
         NmCommandRecord ind_no_scratch{};

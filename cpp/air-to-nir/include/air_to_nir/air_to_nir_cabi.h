@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #define NM_AIR_CHIP_ADRENO_732      UINT32_C(0x43030b00) /* Mesa FD735 */
+#define NM_AIR_MAX_BRANCHSTACK      UINT32_C(64) /* Mesa ir3_compiler.max_branchstack */
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CABI_VERSION         UINT32_C(3) /* v3: per-linked-function FCs + NmAirStitchGraph */
