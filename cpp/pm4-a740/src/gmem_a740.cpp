@@ -4,6 +4,7 @@
 // (`tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_pass.cc`, `fd6_gmem_cache.h`, `freedreno_devices.py`)
 // and golden A740 captures (`05_ycbcr_video__pid661__sub1.txt:481`).
 
+#include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
@@ -339,12 +340,14 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
         out_dw[0] = static_cast<uint32_t>(d * 65535.0f + 0.5f) & 0xFFFFu;
         return;
     }
-    const bool is_srgb = (fmt == NM_FMT_RGBA8_UNORM_SRGB || fmt == NM_FMT_BGRA8_UNORM_SRGB);
+    const bool is_srgb =
+        (fmt == NM_FMT_R8_UNORM_SRGB || fmt == NM_FMT_RG8_UNORM_SRGB ||
+         fmt == NM_FMT_RGBA8_UNORM_SRGB || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     if (is_srgb) {
         for (int i = 0; i < 3; ++i) c[i] = linear_to_srgb(c[i]);
     }
     auto u8_unorm = [](float v) -> uint32_t {
-        if (v <= 0.0f) return 0u;
+        if (!(v > 0.0f)) return 0u;  // also catches NaN, which would otherwise reach the integer cast
         if (v >= 1.0f) return 255u;
         return static_cast<uint32_t>(v * 255.0f + 0.5f);
     };
@@ -712,11 +715,11 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
                    att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
             hw_fmt = FMT6_32_FLOAT;
         } else {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
     } else {
         hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
-        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
     // 1. Exact render-area scissor (unaligned for GMEM clear).
@@ -782,7 +785,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
 
     if (aspect == ResolveClearAspect::Stencil) {
         if (att.layout != NM_LAYOUT_TILED_6_3) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         hw_fmt = FMT6_8_UINT;
         sw = WZYX;
@@ -810,12 +813,12 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
             pixel_va = att.va + st_off;
             eff_pitch = st_layout.pixel_pitch;
         } else {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
     } else if (aspect == ResolveClearAspect::Depth) {
         // Contract 7 (#228.2): Linear D/S is unsupported on Adreno 740 HW.
         if (att.layout == NM_LAYOUT_LINEAR) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (att.pixel_format == NM_FMT_DEPTH16_UNORM) {
             hw_fmt = FMT6_16_UNORM;
@@ -825,7 +828,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
             hw_fmt = FMT6_32_FLOAT;
             sw = WZYX;
         } else {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
         if (is_ubwc) {
@@ -845,7 +848,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
         }
     } else {
         hw_fmt = map_gmem_color_format(att.pixel_format, sw, srgb);
-        if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        if (hw_fmt == FMT6_NONE) return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
         if (is_ubwc) {
             NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
@@ -1022,7 +1025,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
     bool dst_srgb = false;
     const auto dst_hw_fmt = map_gmem_color_format(dst_1x.pixel_format, dst_sw, dst_srgb);
     if (dst_hw_fmt == FMT6_NONE) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     const auto src_hw_fmt = (dst_hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
         ? FMT6_10_10_10_2_UNORM
@@ -1238,7 +1241,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
     std::memset(out_plan, 0, sizeof(*out_plan));
 
     if (rp->color_count > 8u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     if (rp->color_count == 0 && rp->has_depth_stencil == 0) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -1249,7 +1252,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
     }
     const uint32_t samples = rp->sample_count ? rp->sample_count : 1u;
     if (samples != 1u && samples != 2u && samples != 4u) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
     uint32_t c_cpp[8]{};
@@ -1266,13 +1269,13 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
         enum a3xx_color_swap sw{};
         bool srgb = false;
         if (map_gmem_color_format(ci.pixel_format, sw, srgb) == FMT6_NONE) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         const uint32_t base_cpp = pixel_format_cpp(ci.pixel_format);
         c_cpp[i] = base_cpp * samples;
         if (!attachment_safe_for_fast_gmem_resolve(ci, rp->render_width, rp->render_height,
                                                    base_cpp, samples, true, false)) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         const bool wants_resolve =
             (ci.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
@@ -1280,7 +1283,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
         if (wants_resolve) {
             const bool has_res = (resolve_colors != nullptr) && ((resolve_mask & (1u << i)) != 0u);
             if (samples <= 1u || !has_res) {
-                return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
             }
             const auto &res = resolve_colors[i];
             if ((res.sample_count != 0u && res.sample_count != 1u) ||
@@ -1315,7 +1318,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
                     }
                 }
                 if (!cp_blit_ok) {
-                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                    return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
                 }
             }
         }
@@ -1327,11 +1330,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
         const auto &ds = rp->depth_stencil;
         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
         if (!is_s8_only && map_gmem_depth_format(ds.pixel_format) == DEPTH6_NONE) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (!attachment_safe_for_fast_gmem_resolve(ds, rp->render_width, rp->render_height,
                                                    pixel_format_cpp(ds.pixel_format), samples, false, false)) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (!is_s8_only) {
             ds_cpp = pixel_format_cpp(ds.pixel_format) * samples;
@@ -1388,11 +1391,11 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
 
     for (uint32_t i = 0; i < rp->color_count; ++i) {
         if (!alloc_att(c_cpp[i], c_off[i])) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
     }
     if (!alloc_att(ds_cpp, ds_off) || !alloc_att(stencil_cpp, st_off) || max_pixels == UINT32_MAX) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
     // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
@@ -1429,7 +1432,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
     }
 
     if (best_w == 0u || best_h == 0u || best_tiles == 0u || best_tiles > NM_A740_GMEM_MAX_TILES) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     // Verify A740 tile_align_w (96 -> multiple of 32) and tile_align_h (32) hardware constraints.
     if ((best_w % tile_align_w) != 0u || (best_h % tile_align_h) != 0u) {
@@ -2325,34 +2328,10 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
-    // 1. Clean all dirty caches first (Mesa tu6_emit_flushes: tu_cmd_buffer.cc:350-420):
-    //    CCU color/depth cleans + A7XX resolve/blit clean (+ A750 CACHE_CLEAN for
-    //    ubwc_coherency_quirk) drain in parallel before a single CP_WAIT_MEM_WRITES + WFI.
-    NmEmitStatus st = emit_event_write7(writer, CCU_CLEAN_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_CLEAN_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_RESOLVE_CLEAN);
-    if (st != NM_EMIT_OK) return st;
-    if (writer.is_a750()) {
-        st = emit_event_write7(writer, CACHE_CLEAN);
-        if (st != NM_EMIT_OK) return st;
-    }
-    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-
-    // 2. Invalidate CCU & UCHE strictly AFTER CP_WAIT_MEM_WRITES + WFI (fixes PERF-7 ordering
-    //    and ensures live CCU/resolve lines drain before invalidation), followed by a single WFI
-    //    before restoring RB_CCU_CACHE_CNTL back to SYSMEM (0x180000).
-    st = emit_event_write7(writer, CCU_INVALIDATE_COLOR);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_event_write7(writer, CACHE_INVALIDATE7);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+    // 1+2. Clean all dirty caches (CCU color/depth + A7XX resolve/blit + A750 CACHE_CLEAN) ->
+    //      CP_WAIT_MEM_WRITES + WFI -> invalidate CCU & UCHE -> WFI, updating IbWriter barrier
+    //      state so trailing SIGNAL_FENCE / close_current_segment coalesce cleanly.
+    NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
     // Reset software visibility override to 0 before leaving GMEM pass.

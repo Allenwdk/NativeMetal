@@ -363,7 +363,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     iova_alloc: IovaAllocator,
     last_faults: u64,
     last_suspends: u64,
-    bos: BTreeMap<u64, XnuBo>,
+    bos: metal_plan::FxHashMap<u64, XnuBo>,
     pending_ibs: VecDeque<PendingIbBo>,
     retired_ib_bos: Vec<PooledIbBo>,
     quarantined_ibs: Vec<PooledIbBo>,
@@ -512,7 +512,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             iova_alloc,
             last_faults: st.faults,
             last_suspends: st.suspends,
-            bos: BTreeMap::new(),
+            bos: metal_plan::FxHashMap::default(),
             pending_ibs: VecDeque::new(),
             retired_ib_bos: Vec::new(),
             quarantined_ibs: Vec::new(),
@@ -543,6 +543,26 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    /// Raw RO shared status-page pointer (immutable for device lifetime) for lock-free pre-wait peeks.
+    pub fn status_page_raw_ptr(&self) -> Option<usize> {
+        self.status_page.map(|p| p.0 as usize)
+    }
+
+    /// Lock-free peek of `(flags, submitted, global_retired, max_ring_retired)` from the RO shared status page.
+    pub fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
+        if ptr == 0 {
+            return None;
+        }
+        let s = Self::read_shared_status_raw(ptr as *const NativeAdrenoSharedStatus)?;
+        let mut max_ring_ret = s.ring_retired[0];
+        if (s.flags & status_page::FLAG_PREEMPTION) != 0
+            && (s.ring_retired[1].wrapping_sub(max_ring_ret) as i32) > 0
+        {
+            max_ring_ret = s.ring_retired[1];
+        }
+        Some((s.flags, s.submitted, s.global_retired, max_ring_ret))
     }
 
     /// 0-trap cross-ring retired check for a submitted fence using the RO shared status page.
@@ -1050,8 +1070,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
-    /// Re-initialize an owned UBWC 4.0 texture BO's flag plane to `0xFF` (all uncompressed blocks)
-    /// when recycling a pooled UBWC texture BO (`nm04a` 64K..2M BO pool invariant).
+    /// Re-initialize a recycled owned UBWC 4.0 texture BO exactly like a fresh owned BO: flag plane
+    /// `0xFF` (all blocks uncompressed) and the pixel area zeroed (`nm04a` 64K..2M BO pool
+    /// invariant). Writing only the flags left the previous owner's compressed stream in place, which
+    /// the new owner then decoded as raw pixels (block garbage, stale window content).
     pub fn reset_ubwc_flag_plane(
         &mut self,
         token: NmResourceToken,
@@ -1090,7 +1112,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 "reset_ubwc_flag_plane BO has no CPU mapping",
             ));
         };
-        let flag_len = (u.flag_total_bytes as usize).min(bo.size_bytes as usize);
+        let total_len = (u.total_bo_bytes as usize).min(bo.size_bytes as usize);
+        let flag_len = (u.flag_total_bytes as usize).min(total_len);
         if !ptr.is_null() && flag_len > 0 {
             unsafe {
                 core::ptr::write_bytes(
@@ -1098,9 +1121,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
                     flag_len,
                 );
+                if total_len > flag_len {
+                    core::ptr::write_bytes(ptr.add(flag_len), 0, total_len - flag_len);
+                }
             }
             if !self.owned_is_coherent() {
-                arm64_clean_dcache_range(ptr, flag_len);
+                arm64_clean_dcache_range(ptr, total_len);
                 self.cpu_clean_count += 1;
             }
         }
@@ -3950,6 +3976,51 @@ mod tests {
         let last_flag = unsafe { *ptr.add(4095) };
         assert_eq!(first_flag, 0xFF, "UBWC4 flag plane must reset to 0xFF uncompressed sentinel");
         assert_eq!(last_flag, 0xFF);
+        backend.free_bo(bo.token).unwrap();
+    }
+
+    /// A recycled UBWC4 texture must look exactly like a freshly allocated one (flag plane 0xFF,
+    /// compressed pixel area zeroed), so the previous owner's compressed stream is never decoded as
+    /// raw pixels by the new owner.
+    #[test]
+    fn reset_ubwc_flag_plane_zeroes_pixel_area_like_fresh_bo() {
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let req = ResourceAllocRequest {
+            kind: ResourceKind::Texture2D as u16,
+            size_bytes: 256 * 256 * 4 + 16384,
+            align_bytes: 4096,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            layout: ImageLayout::Ubwc4 as u16,
+            width: 256,
+            height: 256,
+            stride_bytes: 256 * 4,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let bo = backend.allocate_or_import(&req).unwrap();
+        let (ptr, len) = backend.bo_cpu_ptr(bo.token).unwrap();
+        let u = metal_plan::compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
+            .unwrap();
+        let total = (u.total_bo_bytes as usize).min(len);
+        let flag_len = (u.flag_total_bytes as usize).min(total);
+        assert!(flag_len > 0 && total > flag_len);
+        unsafe {
+            core::ptr::write_bytes(ptr, 0x5A, total);
+        }
+        backend
+            .reset_ubwc_flag_plane(bo.token, 256, 256, PixelFormat::Bgra8Unorm as u16, 1, 256 * 4)
+            .unwrap();
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, total) };
+        assert!(bytes[..flag_len].iter().all(|&b| b == 0xFF), "flag plane must be 0xFF");
+        assert!(
+            bytes[flag_len..].iter().all(|&b| b == 0),
+            "compressed pixel area must be zeroed like a fresh owned BO"
+        );
         backend.free_bo(bo.token).unwrap();
     }
 }

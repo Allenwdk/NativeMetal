@@ -457,21 +457,26 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
     }
 
-    static const bool s_cs_single_on_spill = []() {
+    static const bool s_single_on_spill = []() {
         const char *e = std::getenv("NM_AIR_CS_SINGLE_ON_SPILL");
         return !e || !e[0] || e[0] != '0';
     }();
-    nir_shader *cs_retry_nir =
-        (s_cs_single_on_spill && entry.stage == AirStage::Compute &&
-         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE)
-            ? nir_shader_clone(nullptr, nir)
-            : nullptr;
+    static const bool s_log_fs_spill = []() {
+        const char *e = std::getenv("NATIVE_METAL_LOG_FS_SPILL");
+        return e && e[0] && e[0] != '0';
+    }();
+    const bool eligible_single_on_spill =
+        s_single_on_spill &&
+        (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
+        sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
+    nir_shader *spill_retry_nir =
+        eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
 
     // ir3_shader_from_nir takes ownership of `nir`!
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
-        if (cs_retry_nir) ralloc_free(cs_retry_nir);
+        if (spill_retry_nir) ralloc_free(spill_retry_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
@@ -482,24 +487,31 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
-        if (cs_retry_nir) ralloc_free(cs_retry_nir);
+        if (spill_retry_nir) ralloc_free(spill_retry_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
         return res;
     }
 
-    if (cs_retry_nir) {
+    if (spill_retry_nir) {
         if (v->info.double_threadsize && v->pvtmem_size > 0u) {
             struct ir3_shader_options single_opts = sh_opts;
             single_opts.api_wavesize = IR3_SINGLE_ONLY;
             single_opts.real_wavesize = IR3_SINGLE_ONLY;
-            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, cs_retry_nir, &single_opts);
-            cs_retry_nir = nullptr;
+            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
+            spill_retry_nir = nullptr;
             if (s2) {
                 struct ir3_shader_variant *v2 =
                     ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
                 if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 &&
                     v2->pvtmem_size < v->pvtmem_size) {
+                    if (s_log_fs_spill && entry.stage == AirStage::Fragment) {
+                        std::fprintf(stderr,
+                                     "[NM-AIR] FS-SINGLE-ON-SPILL fn=%s pvt=%u->%u regs=%d->%d instr=%u->%u\n",
+                                     entry.func_name.c_str(), v->pvtmem_size, v2->pvtmem_size,
+                                     v->info.max_reg + 1, v2->info.max_reg + 1,
+                                     v->info.sizedwords / 2u, v2->info.sizedwords / 2u);
+                    }
                     ir3_shader_destroy(shader);
                     shader = s2;
                     v = v2;
@@ -508,8 +520,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 }
             }
         } else {
-            ralloc_free(cs_retry_nir);
-            cs_retry_nir = nullptr;
+            ralloc_free(spill_retry_nir);
+            spill_retry_nir = nullptr;
         }
     }
 
