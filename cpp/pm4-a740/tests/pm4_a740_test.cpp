@@ -6674,6 +6674,29 @@ void test_inprocess_emit_parity_and_validation() {
     nm_pm4_a740_result_free(&pub_res);
     nm_pm4_a740_result_free(&inp_res);
 
+    // The same group counts can describe a full dispatch or an exact thread grid.
+    // 4 groups of 64 with a 5-thread tail must dispatch 197, not 256, threads.
+    for (const uint64_t tail : {0ULL, 0x80000004ULL}) {
+        NmCommandRecord exact = c_disp;
+        exact.inline_args[1] |= tail << 32;
+        auto dispatch = build_batch(as_gen, {c_pipe, exact}, ress, {}, {}, {});
+        NmPm4SegmentedResult result{};
+        assert(nm_pm4_a740_emit_batch(dispatch.data(), dispatch.size(), as_gen, nullptr, &result) == NM_EMIT_OK);
+        std::vector<uint32_t> words(result.words, result.words + result.word_count);
+        uint32_t value = 0;
+        assert(last_reg_value(words, SP_CS_NDRANGE_1(A7XX, .globalsize_x = 0).reg, &value));
+        assert(value == (tail ? 197u : 256u));
+        assert(last_reg_value(words, SP_CS_NDRANGE_7(A7XX, .localsizex = 0).reg, &value));
+        assert(value == SP_CS_NDRANGE_7(A7XX, .localsizex = tail ? 4u : 63u).value);
+        nm_pm4_a740_result_free(&result);
+    }
+    NmCommandRecord invalid_tail = c_disp;
+    invalid_tail.inline_args[1] |= 0x80000040ULL << 32;
+    auto invalid_dispatch = build_batch(as_gen, {c_pipe, invalid_tail}, ress, {}, {}, {});
+    NmPm4SegmentedResult invalid_result{};
+    assert(nm_pm4_a740_emit_batch(invalid_dispatch.data(), invalid_dispatch.size(), as_gen,
+                                  nullptr, &invalid_result) == NM_EMIT_ERR_INVALID_ARGUMENT);
+
     // 2. Corrupting ONLY checksum: public emitter MUST reject with NM_EMIT_ERR_CHECKSUM_MISMATCH.
     auto bad_crc = batch;
     bad_crc[offsetof(NmCommandBatchHeader, checksum)] ^= 0xFFu;

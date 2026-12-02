@@ -275,6 +275,19 @@ int32_t nm_v2_batch_dispatch_compute_ex(NmV2CommandBatch *batch, uint32_t gx, ui
                                         uint32_t bound_count,
                                         const uint8_t *push_consts,
                                         uint32_t push_const_bytes);
+/* Exact thread dimensions for dispatchThreads. Three zeros select full groups. */
+int32_t nm_v2_batch_dispatch_compute_grid(NmV2CommandBatch *batch,
+                                          uint32_t gx, uint32_t gy, uint32_t gz,
+                                          uint32_t lx, uint32_t ly, uint32_t lz,
+                                          uint32_t tx, uint32_t ty, uint32_t tz,
+                                          const uint64_t *bound_token_ids,
+                                          const uint32_t *bound_token_gens,
+                                          const uint16_t *bound_token_kinds,
+                                          const uint64_t *bound_offsets,
+                                          const uint32_t *bound_slots,
+                                          const uint8_t *bound_is_write,
+                                          uint32_t bound_count, const uint8_t *push_consts,
+                                          uint32_t push_const_bytes);
 
 typedef struct NmV2RenderAttachmentDesc {
     uint64_t token_id;

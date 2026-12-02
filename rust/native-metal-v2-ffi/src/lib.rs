@@ -2257,6 +2257,30 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_ex(
     push_consts: *const u8,
     push_const_bytes: u32,
 ) -> i32 {
+    nm_v2_batch_dispatch_compute_grid(
+        batch, gx, gy, gz, lx, ly, lz, 0, 0, 0,
+        bound_token_ids, bound_token_gens, bound_token_kinds, bound_offsets, bound_slots,
+        bound_is_write, bound_count, push_consts, push_const_bytes,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn nm_v2_batch_dispatch_compute_grid(
+    batch: *mut NmV2CommandBatch,
+    gx: u32, gy: u32, gz: u32,
+    lx: u32, ly: u32, lz: u32,
+    tx: u32, ty: u32, tz: u32,
+    bound_token_ids: *const u64,
+    bound_token_gens: *const u32,
+    bound_token_kinds: *const u16,
+    bound_offsets: *const u64,
+    bound_slots: *const u32,
+    bound_is_write: *const u8,
+    bound_count: u32,
+    push_consts: *const u8,
+    push_const_bytes: u32,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -2272,6 +2296,10 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_ex(
         if push_const_bytes > 0 && push_consts.is_null() {
             return NM_V2_ERR_INVALID_ARG;
         }
+        let last_group = match compute_last_group_word([gx, gy, gz], [lx, ly, lz], [tx, ty, tz]) {
+            Some(word) => word,
+            None => return NM_V2_ERR_INVALID_ARG,
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
@@ -2312,9 +2340,30 @@ pub extern "C" fn nm_v2_batch_dispatch_compute_ex(
         } else {
             Vec::new()
         };
-        p.dispatch_compute([gx, gy, gz], [lx, ly, lz], None, bound, pc);
+        p.dispatch_compute_with_last_group([gx, gy, gz], [lx, ly, lz], last_group, None, bound, pc);
         NM_V2_OK
     })
+}
+
+// The DISPATCH_COMPUTE record uses the upper half of inline_args[1].
+// Bit 31 indicates a short final group. Bits 0..9, 10..19 and 20..25
+// encode the final X/Y/Z lane counts minus one, as in SP_CS_NDRANGE_7.
+fn compute_last_group_word(groups: [u32; 3], local: [u32; 3], threads: [u32; 3]) -> Option<u32> {
+    if threads == [0; 3] {
+        return Some(0);
+    }
+    let mut last = [0; 3];
+    for (axis, maximum) in [1024, 1024, 64].into_iter().enumerate() {
+        if local[axis] == 0 || local[axis] > maximum || threads[axis] == 0 ||
+            groups[axis] != threads[axis].div_ceil(local[axis]) {
+            return None;
+        }
+        last[axis] = (threads[axis] - 1) % local[axis] + 1;
+    }
+    if last == local {
+        return Some(0);
+    }
+    Some((1u32 << 31) | (last[0] - 1) | ((last[1] - 1) << 10) | ((last[2] - 1) << 20))
 }
 
 #[repr(C)]
@@ -6619,6 +6668,16 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compute_grid_keeps_the_exact_tail_in_xyz() {
+        assert_eq!(super::compute_last_group_word([4, 2, 2], [64, 2, 2], [197, 3, 3]), Some(0x80000004));
+        assert_eq!(super::compute_last_group_word([4, 2, 2], [64, 2, 2], [256, 4, 4]), Some(0));
+        assert_eq!(super::compute_last_group_word([4, 2, 2], [64, 2, 2], [0; 3]), Some(0));
+        assert_eq!(super::compute_last_group_word([4, 2, 2], [64, 2, 2], [192, 3, 3]), None);
+        assert_eq!(super::compute_last_group_word([4, 2, 2], [64, 2, 2], [197, 0, 3]), None);
+        assert_eq!(super::compute_last_group_word([4, 2, 2], [64, 0, 2], [197, 3, 3]), None);
+    }
+
     use super::*;
 
     #[test]
