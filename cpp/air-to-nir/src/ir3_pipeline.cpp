@@ -278,15 +278,27 @@ void run_frontend_nir_passes(nir_shader *nir) {
     mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
-    nir_opt_find_array_copies(nir);
-    nir_opt_copy_prop_vars(nir);
-    nir_opt_dead_write_vars(nir);
-    nir_split_var_copies(nir);
-    nir_lower_var_copies(nir);
-    nir_opt_copy_prop_vars(nir);
-    nir_opt_combine_stores(nir, nir_var_all);
     nir_lower_vars_to_ssa(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+        // Lift large constant-global lookup tables (e.g. cglob arrays materialized as
+        // thousands of store_deref instructions) into nir->constant_data in O(N) before
+        // quadratic nir_opt_copy_prop_vars (matching Mesa ir3_nir.c:1521).
+        if (nir_opt_large_constants(nir, glsl_get_vec4_size_align_bytes, 32)) {
+            nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+        }
+    }
+    if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+        nir_opt_find_array_copies(nir);
+        nir_opt_copy_prop_vars(nir);
+        nir_opt_dead_write_vars(nir);
+        nir_split_var_copies(nir);
+        nir_lower_var_copies(nir);
+        nir_opt_copy_prop_vars(nir);
+        nir_lower_vars_to_ssa(nir);
+        nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    }
+    nir_opt_combine_stores(nir, nir_var_all);
 
     nir_lower_system_values(nir);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
@@ -337,13 +349,17 @@ void run_frontend_nir_passes(nir_shader *nir) {
             progress = true;
             nir_opt_constant_folding(nir);
             nir_opt_deref(nir);
-            nir_opt_copy_prop_vars(nir);
-            nir_opt_dead_write_vars(nir);
-            nir_split_var_copies(nir);
-            nir_lower_var_copies(nir);
-            nir_opt_combine_stores(nir, nir_var_function_temp);
             nir_lower_vars_to_ssa(nir);
             nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+            if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+                nir_opt_copy_prop_vars(nir);
+                nir_opt_dead_write_vars(nir);
+                nir_split_var_copies(nir);
+                nir_lower_var_copies(nir);
+                nir_opt_combine_stores(nir, nir_var_function_temp);
+                nir_lower_vars_to_ssa(nir);
+                nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+            }
         }
         progress |= nir_opt_remove_phis(nir);
         progress |= nir_opt_undef(nir);
