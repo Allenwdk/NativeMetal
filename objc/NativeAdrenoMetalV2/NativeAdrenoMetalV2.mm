@@ -10877,10 +10877,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
-    if (sDisableHeapTiled || is3D || mips != 1 || slices != 1 || sampleCount != 1) {
+    if (sDisableHeapTiled || is3D || mips != 1 || slices != 1) {
         return NM_LAYOUT_LINEAR;
     }
     if ((desc.textureType != MTLTextureType2D &&
+         desc.textureType != MTLTextureType2DMultisample &&
          !(desc.textureType == MTLTextureType2DArray && slices == 1)) ||
         (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless) ||
         desc.width < 16 || desc.height < 16 ||
@@ -10895,7 +10896,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     }
     NmA740Tiled63Layout tiled{};
     if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height,
-                                       fmt, 1u, 1u, &tiled) == NM_EMIT_OK) {
+                                       fmt, (uint32_t)sampleCount, 1u, &tiled) == NM_EMIT_OK) {
         return NM_LAYOUT_TILED_6_3;
     }
     return NM_LAYOUT_LINEAR;
@@ -10968,7 +10969,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
         NmA740Tiled63Layout tiled{};
         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                           1u, 1u, &tiled) != NM_EMIT_OK) {
+                                           (uint32_t)sampleCount, 1u, &tiled) != NM_EMIT_OK) {
             return nil;
         }
         layout = NM_LAYOUT_TILED_6_3;
@@ -11040,7 +11041,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         }
         return nil;
     }
-    if (isDepthStencil && sampleCount > 1) {
+    if (sampleCount > 1) {
         nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
     }
 
@@ -25187,6 +25188,47 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         return tex;
     }
 
+    // Adreno has no linear MSAA color layout: GMEM load/store blits interpret a TILE6_LINEAR
+    // MSAA buffer with the wrong sample geometry (2x2 sample quads read as pixels). Turnip always
+    // tiles MSAA color (tu_image.cc:669 default TILE6_3), so match it here.
+    if (sampleCount > 1 && !isDepthStencil && mips == 1 && layers == 1 && is2dOrMsaa &&
+        desc.width >= 16 && desc.height >= 16 && !nm_v2_is_bc_format(fmt)) {
+        NmA740Tiled63Layout tiled{};
+        const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                                (uint32_t)sampleCount, 1u, &tiled);
+        if (tst == NM_EMIT_OK) {
+            NmV2ResourceInfo info{};
+            const int32_t arc = nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, tiled.total_bo_bytes, 4096,
+                                                                 fmt, NM_LAYOUT_TILED_6_3,
+                                                                 (uint32_t)desc.width, (uint32_t)desc.height,
+                                                                 tiled.pixel_pitch, 0, &info);
+            if (arc == NM_V2_OK) {
+                nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+                NMV2Texture *tex = [[NMV2Texture alloc] init];
+                tex->_device = (id<MTLDevice>)self;
+                tex->_backendBox = st->_backendBox;
+                tex->_res = info;
+                tex->_desc = [desc copy];
+                tex->_bytesPerRow = tiled.pixel_pitch;
+                tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
+                tex->_layerSizeBytes = tiled.layer_size;
+                tex->_bufferOffset = 0;
+                tex->_nmPixelFormat = fmt;
+                tex->_layout = NM_LAYOUT_TILED_6_3;
+                nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+                if (nm_v2_uke_trace_wallpaper()) {
+                    os_log_error(OS_LOG_DEFAULT,
+                                 "NativeMetal wallpaper msaa tex: %ux%u samples=%lu layout=tiled63 pitch=%u bytes=%llu",
+                                 (unsigned)desc.width, (unsigned)desc.height, (unsigned long)sampleCount,
+                                 (unsigned)tiled.pixel_pitch, (unsigned long long)tiled.total_bo_bytes);
+                }
+#endif
+                return tex;
+            }
+        }
+    }
+
     // Phase 3 Layer 6: Multi-mip and/or multi-slice (2DArray / Cube) Linear color texture layout.
     if (sampleCount == 1 && !is3D && (mips > 1 || layers > 1)) {
         NmV2LinearMipLayout mipLayout{};
@@ -26181,7 +26223,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
         NmA740Tiled63Layout tiled{};
         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                           1u, 1u, &tiled) == NM_EMIT_OK) {
+                                           (uint32_t)sampleCount, 1u, &tiled) == NM_EMIT_OK) {
             return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
         }
     }
