@@ -697,6 +697,21 @@ NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
     return NM_EMIT_OK;
 }
 
+NmEmitStatus nm_a740_pack_texture_presence(uint64_t slot_va, uint64_t low, uint64_t high,
+                                           uint32_t out_dwords[16]) {
+    // A740 consumes the first two dwords as an UBO descriptor. Store the
+    // 128-bit mask in the final aligned 16 bytes of the descriptor slot.
+    constexpr uint64_t offset = NM_A740_BINDLESS_DESC_BYTES - 16;
+    if (!slot_va || slot_va > UINT64_MAX - offset) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    const NmEmitStatus status = nm_a740_pack_ubo_descriptor(slot_va + offset, 16, out_dwords);
+    if (status != NM_EMIT_OK) return status;
+    out_dwords[12] = static_cast<uint32_t>(low);
+    out_dwords[13] = static_cast<uint32_t>(low >> 32);
+    out_dwords[14] = static_cast<uint32_t>(high);
+    out_dwords[15] = static_cast<uint32_t>(high >> 32);
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
                                              uint32_t out_dwords[16]) {
     return nm_a740_pack_texture_descriptor_ex(params, nullptr, 0.0f, out_dwords);

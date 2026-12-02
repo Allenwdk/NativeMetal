@@ -22,8 +22,8 @@ extern "C" {
 
 #define NM_A740_BINDLESS_DESC_DWORDS         UINT32_C(16)
 #define NM_A740_BINDLESS_DESC_BYTES          UINT32_C(64)
-#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(200)
-#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 200 * 64B (12,800B) */
+#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(201)
+#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 201 * 64B (12,864B) */
 /* Stage 2 Wave B (#204/#206): Argument buffer fields map to desc_slot = 256 + B*32 + field_id. */
 #define NM_A740_SLOT_ARGBUF_BASE             UINT32_C(256)
 #define NM_A740_SLOT_ARGBUF_STRIDE           UINT32_C(32)
@@ -41,6 +41,7 @@ extern "C" {
 #define NM_A740_SLOT_INLINE_SAMP_MAX     UINT32_C(16)
 #define NM_A740_SLOT_FB_FETCH_BASE       UINT32_C(192)
 #define NM_A740_SLOT_FB_FETCH_MAX        UINT32_C(8)
+#define NM_A740_SLOT_TEXTURE_PRESENCE    UINT32_C(200)
 
 enum NmA740TexType {
     NM_A740_TEX_1D       = 0,
@@ -150,6 +151,10 @@ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
  * per Mesa tu_descriptor_set.cc:1170-1186, words 2..15 zeroed). */
 NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
                                          uint32_t out_dwords[16]);
+
+/* Pack the reserved descriptor and its 128-bit texture mask in one slot. */
+NmEmitStatus nm_a740_pack_texture_presence(uint64_t slot_va, uint64_t low, uint64_t high,
+                                           uint32_t out_dwords[16]);
 
 /* Compute exact A740 TILE6_LINEAR mipmap + array-layer layout (Mesa fd6_layout.c / fdl_pitch). */
 NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,

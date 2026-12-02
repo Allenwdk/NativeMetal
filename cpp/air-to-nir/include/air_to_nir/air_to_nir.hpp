@@ -110,6 +110,7 @@ struct LoweredReflectionMeta {
     uint32_t local_size[3] = {0, 0, 0};
     uint32_t fb_fetch_mask = 0;
     bool uses_bindless = false;
+    bool uses_texture_presence = false;
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;

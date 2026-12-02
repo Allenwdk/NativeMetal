@@ -84,7 +84,10 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
     NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
     NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_TEXTURE_PRESENCE  = 1u << 23, /* Reads the per-stage directly bound texture mask */
 };
+
+#define NM_AIR_TEXTURE_PRESENCE_UBO_SLOT UINT32_C(200)
 
 typedef enum NmAirBindingKind {
     NM_AIR_BIND_BUFFER_DEVICE      = 1,
