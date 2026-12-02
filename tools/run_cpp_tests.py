@@ -679,8 +679,19 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         )
 
 
+def run_astc_layout_test(repo_root: Path) -> None:
+    source = repo_root / "objc/NativeAdrenoMetalV2/tests/test_astc_layout.cpp"
+    with tempfile.TemporaryDirectory() as td:
+        binary = Path(td) / "test_astc_layout"
+        subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                        str(source), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
+    run_astc_layout_test(repo_root)
     run_pm4_a740_tests(repo_root)
     run_compiler_shim_tests(repo_root)
     return 0
