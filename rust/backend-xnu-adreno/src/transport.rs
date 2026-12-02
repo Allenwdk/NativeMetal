@@ -83,7 +83,7 @@ pub trait XnuAdrenoTransport: Send {
 // ============================================================================
 // Real macOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
 // ============================================================================
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod iokit {
     use core::ptr::{read_volatile, write_volatile};
     use core::sync::atomic::{fence, Ordering};
@@ -570,6 +570,7 @@ unsafe impl Send for MockKernelBo {}
 
 pub struct MockXnuTransport {
     pub params_flags: u32,
+    pub device_info_override: Option<NativeAdrenoAbiDeviceInfo>,
     pub va_size_override: Option<u64>,
     pub fail_method: Option<u32>,
     pub fail_map_cpu_view: bool,
@@ -624,6 +625,7 @@ impl Default for MockXnuTransport {
         });
         Self {
             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+            device_info_override: None,
             va_size_override: None,
             fail_method: None,
             fail_map_cpu_view: false,
@@ -718,7 +720,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 Ok(b.len())
             }
             method::GET_DEVICE_INFO => {
-                let info = NativeAdrenoAbiDeviceInfo {
+                let info = self.device_info_override.unwrap_or(NativeAdrenoAbiDeviceInfo {
                     chip_id: ADRENO740_CHIP_ID,
                     gmem_bytes: ADRENO740_GMEM_BYTES,
                     gmem_base: ADRENO740_GMEM_BASE,
@@ -731,7 +733,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     ubwc_version: ADRENO740_UBWC_VERSION,
                     flags: device_flags::CLIENT_IOVA | device_flags::CACHED_COHERENT,
                     reserved: 0,
-                };
+                });
                 let b = as_bytes(&info);
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())

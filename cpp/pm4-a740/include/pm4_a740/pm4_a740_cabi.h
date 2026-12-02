@@ -99,6 +99,19 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
                                               const NmPm4EmitConfig *config,
                                               NmPm4SegmentedResult *out_result);
 
+/* Bounded location for a refused batch. stage names static driver code. */
+typedef struct NmPm4EmitFailure {
+    uint32_t command_index; /* UINT32_MAX before a command has been decoded */
+    uint32_t opcode;
+    uint32_t pass_id;
+    const char *stage;
+    uint32_t details[4]; /* stage-specific, zero when unavailable */
+} NmPm4EmitFailure;
+
+NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_failure(
+    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, NmPm4SegmentedResult *out_result, NmPm4EmitFailure *failure);
+
 /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
 void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
 

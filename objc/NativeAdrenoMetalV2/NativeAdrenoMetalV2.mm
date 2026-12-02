@@ -5,12 +5,20 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <IOSurface/IOSurface.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <TargetConditionals.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#if !TARGET_OS_IOS
 #include <mach/mach_vm.h>
 #include <mach/thread_policy.h>
+#else
+#include <libkern/OSCacheControl.h>
+#include <mach/thread_policy.h>
+#include <ptrauth.h>
+#include <sys/sysctl.h>
+#endif
 #include <malloc/malloc.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -35,6 +43,19 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+static constexpr MTLBarrierScope kNMV2RenderTargetsBarrier = static_cast<MTLBarrierScope>(1u << 2);
+
+#if TARGET_OS_IOS
+using NMV2RegionAddress = vm_address_t;
+using NMV2RegionSize = vm_size_t;
+static constexpr auto nm_v2_region_recurse = vm_region_recurse_64;
+#else
+using NMV2RegionAddress = mach_vm_address_t;
+using NMV2RegionSize = mach_vm_size_t;
+static constexpr auto nm_v2_region_recurse = mach_vm_region_recurse;
+#endif
+
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1056,6 +1077,72 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
         }                                                                                            \
     } while (0)
 
+#if TARGET_OS_IOS
+static bool nm_v2_is_backboard(void) {
+    return strcmp(getprogname(), "backboardd") == 0;
+}
+
+static bool nm_v2_boot_arg(const char *argument) {
+    char args[1100]{};
+    size_t length = sizeof(args) - 1;
+    if (sysctlbyname("kern.bootargs", args, &length, nullptr, 0) != 0) return false;
+    const size_t argumentLength = strlen(argument);
+    for (const char *p = args; (p = strstr(p, argument)); p += argumentLength) {
+        if ((p == args || p[-1] == ' ') && (p[argumentLength] == '\0' || p[argumentLength] == ' ')) return true;
+    }
+    return false;
+}
+
+static void nm_v2_configure_uke_framebuffer(void) {
+    if (!nm_v2_is_backboard()) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+        if (!nm_v2_boot_arg("sheng-fb-bgra=1") && !nm_v2_boot_arg("fb-bgra=1")) return;
+        setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+        setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+        setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+
+        // Match the existing Uke 24A446 BackBoard contract. Only this
+        // framebuffer-format branch takes the normal BGRA selection.
+        void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart");
+        if (!start) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal Uke framebuffer: missing CARenderServerStart");
+            return;
+        }
+        const uintptr_t address = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer);
+        constexpr uintptr_t branchOffset = 0x1846dce88ULL - 0x184461928ULL;
+        if (address <= branchOffset) return;
+        const vm_address_t site = address - branchOffset;
+        constexpr uint32_t expected = 0x37000608u;
+        constexpr uint32_t nop = 0xd503201fu;
+        uint32_t word = 0;
+        vm_size_t bytes = 0;
+        if (vm_read_overwrite(mach_task_self(), site, sizeof(word), (vm_address_t)&word, &bytes) != KERN_SUCCESS ||
+            bytes != sizeof(word) || (word != expected && word != nop)) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal Uke framebuffer: QuartzCore branch guard rejected");
+            return;
+        }
+        if (word == nop) return;
+        const vm_address_t page = site & ~(vm_address_t)(vm_page_size - 1);
+        if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal Uke framebuffer: cannot prepare private text page");
+            return;
+        }
+        const kern_return_t write = vm_write(mach_task_self(), site, (vm_offset_t)&nop, sizeof(nop));
+        const kern_return_t protect = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                                                 VM_PROT_READ | VM_PROT_EXECUTE);
+        sys_icache_invalidate((void *)site, sizeof(nop));
+        if (write == KERN_SUCCESS && protect == KERN_SUCCESS) {
+            os_log(OS_LOG_DEFAULT, "NativeMetal Uke framebuffer: BGRA selection enabled");
+        } else {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal Uke framebuffer: write=%d protect=%d", write, protect);
+        }
+    });
+}
+#endif
+
 static const char *nm_v2_fetch_dev_err(NmV2Device *dev, char *buf, size_t bufLen) {
     if (!buf || bufLen == 0) return "";
     buf[0] = '\0';
@@ -1203,13 +1290,19 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"NativeAdrenoMetalV2 error"}];
 }
 
-// Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
+// Check the platform's publish marker beside the bundle.
 static BOOL nm_check_publish_marker(void) {
     Dl_info info{};
     if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
         return YES;
     }
     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
+#if TARGET_OS_IOS
+    NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
+    NSString *extensions = [bundleDir stringByDeletingLastPathComponent];
+    NSString *marker = [extensions stringByAppendingPathComponent:@"NativeAdrenoMetalV2.publish"];
+    return access(marker.fileSystemRepresentation, F_OK) == 0;
+#else
     // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
     NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
@@ -1221,6 +1314,7 @@ static BOOL nm_check_publish_marker(void) {
     // Also honor explicit env override for standalone CLI harness testing on macOS.
     const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
     return (env && env[0] == '1') ? YES : NO;
+#endif
 }
 
 // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
@@ -1320,19 +1414,19 @@ static inline BOOL nm_v2_query_vm_object_identity(uint64_t cpuAddr,
     if (outObjId) *outObjId = 0ULL;
     if (outObjOffset) *outObjOffset = 0ULL;
     if (cpuAddr == 0ULL || byteExtent == 0ULL) return NO;
-    mach_vm_address_t addr = (mach_vm_address_t)cpuAddr;
-    mach_vm_size_t size = 0;
+    NMV2RegionAddress addr = (NMV2RegionAddress)cpuAddr;
+    NMV2RegionSize size = 0;
     natural_t depth = 0;
     for (uint32_t step = 0; step < 16u; ++step) {
         vm_region_submap_info_data_64_t info{};
         mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-        const kern_return_t kr = mach_vm_region_recurse(
+        const kern_return_t kr = nm_v2_region_recurse(
             mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &count);
         if (kr != KERN_SUCCESS) return NO;
-        if (addr > (mach_vm_address_t)cpuAddr) return NO;
+        if (addr > (NMV2RegionAddress)cpuAddr) return NO;
         if (info.is_submap) {
             depth += 1u;
-            addr = (mach_vm_address_t)cpuAddr;
+            addr = (NMV2RegionAddress)cpuAddr;
             continue;
         }
         const uint64_t relInRegion = cpuAddr - (uint64_t)addr;
@@ -1417,22 +1511,22 @@ static inline BOOL nm_v2_query_vm_range_identity(uint64_t startVa,
             outSubranges->clear();
             return NO;
         }
-        mach_vm_address_t addr = (mach_vm_address_t)cursor;
-        mach_vm_size_t size = 0;
+        NMV2RegionAddress addr = (NMV2RegionAddress)cursor;
+        NMV2RegionSize size = 0;
         natural_t depth = 0;
         BOOL foundLeaf = NO;
         vm_region_submap_info_data_64_t info{};
         for (uint32_t sub = 0u; sub < 16u; ++sub) {
             mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-            const kern_return_t kr = mach_vm_region_recurse(
+            const kern_return_t kr = nm_v2_region_recurse(
                 mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &count);
-            if (kr != KERN_SUCCESS || addr > (mach_vm_address_t)cursor || size == 0) {
+            if (kr != KERN_SUCCESS || addr > (NMV2RegionAddress)cursor || size == 0) {
                 outSubranges->clear();
                 return NO;
             }
             if (info.is_submap) {
                 depth += 1u;
-                addr = (mach_vm_address_t)cursor;
+                addr = (NMV2RegionAddress)cursor;
                 continue;
             }
             foundLeaf = YES;
@@ -7875,6 +7969,9 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 @end
 
 // Principal discovery shell (`MetalPluginClassName` in Info.plist).
+#if TARGET_OS_IOS
+#define NativeAdrenoMetalDevice NativeAdrenoMetalV2Device
+#endif
 @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
@@ -17409,6 +17506,9 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
     if (_cmdBuf) [_cmdBuf useResidencySets:residencySets count:count];
 }
 - (void)synchronizeResource:(id<MTLResource>)resource {
+    [self _nmV2SynchronizeResource:resource];
+}
+- (void)_nmV2SynchronizeResource:(id<MTLResource>)resource {
     // Pass D1/D2 P1 + #510 P1 #5 / P2 #17: Emit barrier even when _hasGpuCommands == NO to sync prior CBs,
     // and seal any pending shadow write for `resource` (checking BOTH plane 0 and plane 1!) so CPU access sees published data.
     if (_cmdBuf && _cmdBuf->_batch) {
@@ -17458,17 +17558,18 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
 }
 - (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)slice; (void)level;
-    [self synchronizeResource:texture];
+    [self _nmV2SynchronizeResource:texture];
 }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture { (void)texture; }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
     (void)texture; (void)slice; (void)level;
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
-    [self synchronizeResource:texture];
+    [self _nmV2SynchronizeResource:texture];
 }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
-    [self synchronizeTexture:texture slice:slice level:level];
+    (void)slice; (void)level;
+    [self _nmV2SynchronizeResource:texture];
 }
 - (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern readAccessor:(NSInteger)accessor {
     (void)texture; (void)pattern; (void)accessor;
@@ -20797,11 +20898,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     if (!_ended && _cmdBuf && _cmdBuf->_batch) {
-        // nm03 OPT-NM1: A fragment-only MTLBarrierScopeRenderTargets barrier (or textureBarrier)
+        // nm03 OPT-NM1: A fragment-only kNMV2RenderTargetsBarrier barrier (or textureBarrier)
         // synchronizes framebuffer-fetch reads inside GMEM without flushing to DDR (flush_cache=2
         // -> fb_fetch_only=true). Any general/vertex/buffer/texture barrier stays full SYSMEM flush.
         const BOOL fbFetchOnly =
-            (scope == MTLBarrierScopeRenderTargets) &&
+            (scope == kNMV2RenderTargetsBarrier) &&
             (after == MTLRenderStageFragment) &&
             (before == MTLRenderStageFragment);
         const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, fbFetchOnly ? 2u : 1u, 1u);
@@ -20820,7 +20921,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+    [self memoryBarrierWithScope:kNMV2RenderTargetsBarrier
                      afterStages:MTLRenderStageFragment
                     beforeStages:MTLRenderStageFragment];
 }
@@ -23227,7 +23328,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+    [self memoryBarrierWithScope:kNMV2RenderTargetsBarrier
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
 }
 - (void)endEncoding {
     _ended = YES;
@@ -23363,6 +23466,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 
 - (NSString *)name {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return @"Qualcomm Adreno 732 (NativeMetal V2)";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
         : @"Qualcomm Adreno 740 (NativeMetal V2)";
@@ -23411,6 +23515,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (uint64_t)featureProfile { return 10002; }
 - (NSString *)productName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return @"Qualcomm Adreno 732";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750"
         : @"Qualcomm Adreno 740";
@@ -23418,6 +23523,7 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
 - (NSString *)vendorName { return @"Qualcomm"; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return @"Adreno732";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
 - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
@@ -24729,6 +24835,16 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
 
     const OSType surfFourCC = IOSurfaceGetPixelFormat(iosurface);
+#if TARGET_OS_IOS
+    if (plane == 0 && IOSurfaceGetWidth(iosurface) == 3200 && IOSurfaceGetHeight(iosurface) == 2136 &&
+        (desc.usage & MTLTextureUsageRenderTarget) && nm_v2_is_backboard()) {
+        static std::atomic<uint32_t> samples{0};
+        if (samples.fetch_add(1, std::memory_order_relaxed) < 8) {
+            os_log(OS_LOG_DEFAULT, "NativeMetal Uke panel IOSurface: format=0x%x Metal=%lu row=%zu",
+                   surfFourCC, (unsigned long)desc.pixelFormat, IOSurfaceGetBytesPerRow(iosurface));
+        }
+    }
+#endif
     uint16_t ycbcrFmt = NM_FMT_NONE;
     if (planeCount == 2 && plane == 0) {
         if (surfFourCC == 0x34323076u /* '420v' */) ycbcrFmt = NM_FMT_YCBCR_420V;
@@ -28491,6 +28607,10 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+#if TARGET_OS_IOS
+    self = [super init];
+    if (!self) return nil;
+#else
     // Keep this IOGPUMetalDevice discovery shell alive forever because -[IOGPUMetalDevice dealloc]
     // crashes tearing down uninitialized _deviceRef state when IOGPUMetalDevice's own private
     // initializer was not run. The registered Metal device returned to callers is our separate
@@ -28502,10 +28622,14 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
     NMV2_LOCK_RAW(sKeptShellsLock) {
         [keptShells addObject:self];
     }
+#endif
 
     if (!port || !nm_check_publish_marker()) {
         return nil;
     }
+#if TARGET_OS_IOS
+    nm_v2_configure_uke_framebuffer();
+#endif
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
     if (!state) {
         return nil;

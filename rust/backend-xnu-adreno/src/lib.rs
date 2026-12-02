@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, VecDeque};
 use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest};
 use native_metal_schema::{
     is_supported_adreno_chip, visibility_flags, BackendKind, CoherencyMode, NmFenceToken,
+    ADRENO732_CHIP_ID, ADRENO732_GMEM_BYTES, ADRENO740_GMEM_BASE, ADRENO740_HIGHEST_BANK_BIT,
+    ADRENO740_MACROTILE_MODE, ADRENO740_UBWC_SWIZZLE, ADRENO740_UBWC_VERSION,
     NmGpuAddress, NmResourceDescriptor, NmResourceToken, NmVisibilityContract,
     ADRENO740_PAGE_BYTES,
 };
@@ -460,6 +462,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
         if !is_supported_adreno_chip(dev_info.chip_id) {
             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
+        }
+        if dev_info.chip_id == ADRENO732_CHIP_ID
+            && (dev_info.gmem_bytes != ADRENO732_GMEM_BYTES
+                || dev_info.gmem_base != ADRENO740_GMEM_BASE
+                || dev_info.ubwc_version != ADRENO740_UBWC_VERSION
+                || dev_info.ubwc_swizzle != ADRENO740_UBWC_SWIZZLE
+                || dev_info.highest_bank_bit != ADRENO740_HIGHEST_BANK_BIT
+                || dev_info.macrotile_mode != ADRENO740_MACROTILE_MODE)
+        {
+            return Err(XnuAdrenoError::AbiMismatch("A732 GMEM or UBWC geometry differs from the PM4 profile"));
         }
 
         let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
@@ -2932,6 +2944,27 @@ mod tests {
     use super::*;
     use crate::transport::MockXnuTransport;
     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+
+    #[test]
+    fn uke_device_info_must_match_exact_a732_geometry() {
+        let mut transport = MockXnuTransport::default();
+        let mut info = NativeAdrenoAbiDeviceInfo::default();
+        transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut info)).unwrap();
+        info.chip_id = ADRENO732_CHIP_ID;
+        info.gmem_bytes = ADRENO732_GMEM_BYTES;
+        transport.device_info_override = Some(info);
+        assert_eq!(XnuAdrenoBackend::new(transport, 1).unwrap().device_info(), info);
+
+        let mut transport = MockXnuTransport::default();
+        info.gmem_bytes *= 2;
+        transport.device_info_override = Some(info);
+        assert!(matches!(XnuAdrenoBackend::new(transport, 1), Err(XnuAdrenoError::AbiMismatch(_))));
+
+        let mut transport = MockXnuTransport::default();
+        info.chip_id = 0x4303_0B01;
+        transport.device_info_override = Some(info);
+        assert!(matches!(XnuAdrenoBackend::new(transport, 1), Err(XnuAdrenoError::UnsupportedChip(0x4303_0B01))));
+    }
 
     #[test]
     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {

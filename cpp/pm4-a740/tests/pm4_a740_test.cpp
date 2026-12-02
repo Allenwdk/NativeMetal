@@ -561,11 +561,11 @@ void test_164_hardware_and_split_regressions() {
         fill.resource_start = 3;
         fill.resource_count = 1;
         fill.inline_args[0] = ress[3].gpu_addr.va;
-        fill.inline_args[1] = 1024; // 256 dwords -> 4 chunks of 64 dwords
+        fill.inline_args[1] = 384; // two CP_MEM_WRITE chunks, below the A2D fill threshold
         fill.inline_args[2] = 0xDEADBEEFULL;
         std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 3, 0, ress[3].gpu_addr.va, 2, 0}};
         auto b = build_batch(as_gen, {fill}, ress, rels, {}, {});
-        NmPm4EmitConfig split_cfg{460, 64, 64, 16}; // Forces split between chunks!
+        NmPm4EmitConfig split_cfg{460, 3, 64, 16}; // BO reservation forces split between chunks
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &split_cfg, &res) == NM_EMIT_OK);
         assert(res.segment_count >= 2);
@@ -6815,6 +6815,18 @@ void test_inprocess_emit_parity_and_validation() {
     assert(nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), as_gen + 1, nullptr, &g_inp) ==
            NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH);
     nm_pm4_a740_result_free(&g_inp);
+
+    // A structurally valid compute batch can still refuse an unsupported workgroup.
+    c_disp.inline_args[2] = 64ULL | (32ULL << 32);
+    const auto invalid_grid = build_batch(as_gen, {c_pipe, c_disp}, ress, {}, {}, {});
+    NmPm4EmitFailure failure{};
+    NmPm4SegmentedResult refused{};
+    assert(nm_pm4_a740_emit_batch_inprocess_with_failure(
+               invalid_grid.data(), invalid_grid.size(), as_gen, nullptr, &refused, &failure) ==
+           NM_EMIT_ERR_INVALID_ARGUMENT);
+    assert(failure.command_index == 1 && failure.opcode == NM_CMD_DISPATCH_COMPUTE);
+    assert(std::strcmp(failure.stage, "compute dispatch dimensions or state") == 0);
+    assert(refused.words == nullptr && refused.segment_count == 0);
 }
 
 void test_rg11b10_float_gmem_clear_rounding() {
@@ -8389,8 +8401,15 @@ void test_nm02_gmem_ib2_outlining_and_guardrails() {
         assert((tex0 & A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK) == A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_2));
         assert((tex0 & A6XX_TEX_MEMOBJ_0_SWAP__MASK) == A6XX_TEX_MEMOBJ_0_SWAP(WZYX));
         assert(tex_va == NM_ADRENO740_GMEM_BASE + plan.color_gmem_offset[0]);
-        // Verify duplicate PSO bind was deduplicated (body size < 320 dwords instead of ~500)!
-        assert(desc_off < 320u);
+        // The two pipeline binds may both be needed to restore state after a barrier.
+        // Confirm each draw is present in the reusable tile body.
+        unsigned draws = 0;
+        for (size_t n = 0; n < desc_off;) {
+            const uint32_t header = batch.ib2_words[n];
+            if ((header >> 28u) == 7u && ((header >> 16u) & 0x7fu) == CP_DRAW_INDX_OFFSET) ++draws;
+            n += 1u + ((header >> 28u) == 7u ? (header & 0x7fffu) : (header & 0x7fu));
+        }
+        assert(draws == 2u);
         // Verify .rd serialization passes with all 3 patch kinds!
         std::vector<uint8_t> rd;
         assert(nm::pm4::serialize_segmented_batch_to_rd(batch, 0x0000000108000000ULL, rd) == NM_EMIT_OK);
@@ -11895,6 +11914,159 @@ void test_fs_prefetch_reemitted_after_pipeline_bind() {
     }
 }
 
+static void test_uke_a732_gmem() {
+    assert(nm_adreno_gmem_color_ccu_offset(NM_ADRENO732_CHIP_ID) == 0x17a000u);
+    assert(nm_adreno_gmem_color_ccu_offset(NM_ADRENO740_CHIP_ID) == 0x2f4000u);
+    assert(nm_adreno_gmem_color_ccu_offset(NM_ADRENO750_CHIP_ID) == 0x2ac000u);
+    assert(nm_adreno_gmem_color_ccu_offset(0x43030b01u) == 0);
+    nm::pm4::IbLimits limits{};
+    limits.chip_id = NM_ADRENO732_CHIP_ID;
+    nm::pm4::IbWriter writer(limits);
+    assert(writer.sysmem_color_ccu_offset() == 0xc0000u);
+
+    NmRenderPassBeginPayload pass{};
+    pass.render_width = 3200;
+    pass.render_height = 2136;
+    pass.sample_count = 1;
+    pass.color_count = 1;
+    pass.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    pass.colors[0].width = pass.render_width;
+    pass.colors[0].height = pass.render_height;
+    pass.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+    pass.colors[0].store_action = NM_STORE_ACTION_DONT_CARE;
+    NmA740GmemTilePlan plan{};
+    assert(nm_a740_plan_gmem_tiles_mrt_for_chip(limits.chip_id, &pass, nullptr, 0, &plan) == NM_EMIT_OK);
+    assert(plan.total_tiles > 1 && plan.bin_w % 96 == 0 && plan.bin_h % 32 == 0);
+    assert(plan.color_gmem_offset[0] + 4u * plan.bin_w * plan.bin_h <= 0x17a000u);
+    assert(nm_a740_plan_gmem_tiles_mrt_for_chip(0x43030b01u, &pass, nullptr, 0, &plan) ==
+           NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+}
+
+static void test_uke_msaa_clear_sysmem_fallback() {
+    constexpr uint64_t generation = 0xa732u;
+    constexpr uint64_t va = 0x100100000ull;
+    const std::vector<NmResourceDescriptor> resources = {
+        make_res(1, NM_RES_TEXTURE_2D, va, 65536, generation, NM_FMT_BGRA8_UNORM,
+                 64, 64, 1024, NM_LAYOUT_LINEAR),
+    };
+    NmRenderPassBeginPayload pass{};
+    pass.render_width = pass.render_height = 64;
+    pass.render_mode = NM_RENDER_MODE_GMEM;
+    pass.sample_count = 4;
+    pass.color_count = 1;
+    auto &color = pass.colors[0];
+    color.va = va;
+    color.size_bytes = 65536;
+    color.width = color.height = 64;
+    color.stride_bytes = 1024;
+    color.layout = NM_LAYOUT_LINEAR;
+    color.pixel_format = NM_FMT_BGRA8_UNORM;
+    color.load_action = NM_LOAD_ACTION_CLEAR;
+    color.store_action = NM_STORE_ACTION_STORE;
+    color.sample_count = 4;
+
+    std::vector<NmCommandRecord> commands(3);
+    commands[0].opcode = NM_CMD_BEGIN_PASS;
+    commands[0].resource_count = 1;
+    commands[0].payload_bytes = sizeof(pass);
+    commands[0].inline_args[0] = 1;
+    commands[1].opcode = NM_CMD_BARRIER;
+    commands[1].flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH;
+    commands[2].opcode = NM_CMD_END_PASS;
+    commands[2].inline_args[0] = 1;
+    for (auto &cmd : commands) cmd.pass_id = 1;
+
+    const auto *start = reinterpret_cast<const uint8_t *>(&pass);
+    const std::vector<uint8_t> payload(start, start + sizeof(pass));
+    const auto batch = build_batch(generation, commands, resources, {}, {}, payload);
+    NmPm4EmitConfig config{};
+    config.chip_id = NM_ADRENO732_CHIP_ID;
+    NmPm4EmitFailure failure{};
+    NmPm4SegmentedResult emitted{};
+    assert(nm_pm4_a740_emit_batch_inprocess_with_failure(
+               batch.data(), batch.size(), generation, &config, &emitted, &failure) == NM_EMIT_OK);
+    assert(emitted.segment_count == 1);
+    size_t packedPackets = 0;
+    for (size_t index = 0; index < emitted.word_count;) {
+        const uint32_t header = emitted.words[index];
+        if ((header >> 28) == 7u && ((header >> 16) & 0x7fu) == CP_SET_MARKER) ++packedPackets;
+        index += 1u + ((header >> 28) == 7u ? (header & 0x7fffu) : (header & 0x7fu));
+    }
+    assert(packedPackets >= 2); // the GMEM clear and the Sysmem render pass
+    nm_pm4_a740_result_free(&emitted);
+}
+
+static void test_uke_sysmem_fetch_uses_ubwc_pixel_layer_pitch() {
+    constexpr uint32_t dimension = 136;
+    constexpr uint64_t generation = 0xa732u;
+    constexpr uint64_t texture_va = 0x100200000ull;
+    NmA740Ubwc4Layout layout{};
+    assert(nm_a740_compute_ubwc4_layout(dimension, dimension, NM_FMT_BGRA8_UNORM, 1, 1, 1, &layout) ==
+           NM_EMIT_OK);
+    assert(layout.pixel_pitch * dimension != layout.pixel_layer_size);
+    const std::vector<NmResourceDescriptor> resources = {
+        make_res(1, NM_RES_SHADER_BINARY, 0x100100000ull, 4096, generation),
+        make_res(2, NM_RES_SHADER_BINARY, 0x100101000ull, 4096, generation),
+        make_res(3, NM_RES_TEXTURE_2D, texture_va, layout.total_bo_bytes, generation,
+                 NM_FMT_BGRA8_UNORM, dimension, dimension, layout.pixel_pitch, NM_LAYOUT_UBWC_4),
+    };
+    NmRenderPassBeginPayload pass{};
+    pass.render_width = pass.render_height = dimension;
+    pass.render_mode = NM_RENDER_MODE_SYSMEM;
+    pass.sample_count = pass.color_count = 1u;
+    auto &color = pass.colors[0];
+    color.va = texture_va;
+    color.size_bytes = layout.total_bo_bytes;
+    color.width = color.height = dimension;
+    color.stride_bytes = layout.pixel_pitch;
+    color.array_pitch_bytes = layout.pixel_pitch * dimension;
+    color.pixel_format = NM_FMT_BGRA8_UNORM;
+    color.layout = NM_LAYOUT_UBWC_4;
+    color.load_action = NM_LOAD_ACTION_CLEAR;
+    color.store_action = NM_STORE_ACTION_STORE;
+    color.sample_count = 1;
+
+    NmRenderPipelinePayload shader{};
+    shader.vs_va = resources[0].gpu_addr.va;
+    shader.fs_va = resources[1].gpu_addr.va;
+    shader.vs_instrlen = shader.fs_instrlen = 1u;
+    shader.vs_constlen_vec4s = shader.fs_constlen_vec4s = 4u;
+    shader.vs_full_regs = shader.fs_full_regs = 4u;
+    shader.vs_out_count = shader.sample_count = 1u;
+    shader.fs_flags = 1u << 8u; // fetch color attachment 0
+    shader.mrt0_format = NM_FMT_BGRA8_UNORM;
+    shader.color_write_mask = 0xfu;
+    shader.vfd_vertex_regid = shader.vfd_instance_regid = shader.ps_ij_persp_pixel_regid = 0xfcu;
+
+    std::vector<uint8_t> payload(sizeof(pass) + sizeof(shader));
+    std::memcpy(payload.data(), &pass, sizeof(pass));
+    std::memcpy(payload.data() + sizeof(pass), &shader, sizeof(shader));
+    std::vector<NmCommandRecord> commands(3);
+    commands[0].opcode = NM_CMD_BEGIN_PASS;
+    commands[0].resource_start = 2;
+    commands[0].resource_count = 1;
+    commands[0].payload_bytes = sizeof(pass);
+    commands[0].inline_args[0] = 1;
+    commands[1].opcode = NM_CMD_BIND_RENDER_PIPELINE;
+    commands[1].resource_count = 2;
+    commands[1].payload_offset = sizeof(pass);
+    commands[1].payload_bytes = sizeof(shader);
+    commands[2].opcode = NM_CMD_END_PASS;
+    commands[2].inline_args[0] = 1;
+    for (auto &cmd : commands) cmd.pass_id = 1;
+
+    const auto bytes = build_batch(generation, commands, resources, {}, {}, payload);
+    nm::pm4::IbLimits limits{};
+    limits.chip_id = NM_ADRENO732_CHIP_ID;
+    nm::pm4::SegmentedBatch batch{};
+    assert(nm::pm4::emit_command_batch(bytes.data(), bytes.size(), generation, limits, batch) == NM_EMIT_OK);
+    assert(batch.ib2_words.size() >= NM_A740_BINDLESS_DESC_DWORDS);
+    const uint32_t descriptor_pitch = batch.ib2_words[3];
+    assert((descriptor_pitch & A6XX_TEX_MEMOBJ_3_ARRAY_PITCH__MASK) ==
+           A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(layout.pixel_layer_size));
+    assert((descriptor_pitch & A6XX_TEX_MEMOBJ_3_FLAG) != 0);
+}
+
 int main(int argc, char **argv) {
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
@@ -11936,6 +12108,9 @@ int main(int argc, char **argv) {
     test_dynamic_guardband_and_a8_unorm_sysmem_clear();
     test_vfd_dest_cntl_shader_compmask();
     test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order();
+    test_uke_a732_gmem();
+    test_uke_msaa_clear_sysmem_fallback();
+    test_uke_sysmem_fetch_uses_ubwc_pixel_layer_pitch();
     test_nm02_gmem_ib2_outlining_and_guardrails();
     test_sysmem_fbfetch_single_layer_ubwc_array_pitch();
     test_gmem_clear_color_srgb_r8_rg8_and_nan();

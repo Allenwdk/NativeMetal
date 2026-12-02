@@ -172,6 +172,7 @@ private:
 };
 
 struct SegmentedBatch {
+    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
     std::vector<uint32_t> words;
     std::vector<NmIbSegmentDesc> segments;
     std::vector<NmResourceToken> bo_refs;
@@ -264,6 +265,7 @@ public:
     NmEmitStatus ensure_a740_3d_static_init();
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
+    [[nodiscard]] uint32_t sysmem_color_ccu_offset() const;
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
 
     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
