@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 use backend_xnu_adreno::IbSubmitSegment;
 use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
 use metal_plan::{
@@ -34,24 +34,24 @@ const MAX_BINDLESS_REFS: u32 = 4096;
 const MAX_CACHE_ATTACHMENT_FORMATS: u32 = 64;
 const MAX_CACHE_LINKED_HASHES: u32 = 4096;
 
-/// Desktop macOS IB emission limits matching Adreno 740 CP_INDIRECT_BUFFER (20-bit dword count)
-/// and XNU NativeAdrenoUserClient (direct GPU VAs, zero kernel reloc / 256-BO table cap).
-const DESKTOP_MAX_DWORDS_PER_IB: u32 = 262_144; // 1 MiB per IB segment (fits high-draw 3048x2032 passes)
-const DESKTOP_MAX_BO_REFS_PER_IB: u32 = 4096;
-const DESKTOP_MAX_RELOCS_PER_IB: u32 = 32_768;
-#[cfg(all(target_os = "macos", not(test)))]
+// Keep the established iPadOS budgets and the larger upstream macOS budgets.
+const DESKTOP_MAX_DWORDS_PER_IB: u32 = if cfg!(target_os = "ios") { 262_144 } else { 1_000_000 };
+const DESKTOP_MAX_BO_REFS_PER_IB: u32 = if cfg!(target_os = "ios") { 4096 } else { 32_768 };
+const DESKTOP_MAX_RELOCS_PER_IB: u32 = if cfg!(target_os = "ios") { 32_768 } else { 262_144 };
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 const DESKTOP_MAX_SEGMENTS: u32 = 128;
 
-/// Desktop macOS resident memory quota for `ResourceRegistry` (`sheng` has 7.5 GiB unified RAM;
-/// `WindowServer` on 3048x2032 Retina routinely holds >512 MiB of live surfaces + IOSurfaces).
-const DESKTOP_MAX_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+/// Desktop macOS resident memory quota for `ResourceRegistry` (OPD2404 has 14.3 GiB unified RAM;
+/// cap wired GPU BOs at 7 GiB so AAA titles leave >= 7 GiB for macOS, WindowServer, and app RAM
+/// and never trigger wired-memory OOM livelock).
+const DESKTOP_MAX_RESIDENT_BYTES: u64 = if cfg!(target_os = "ios") { 4 } else { 7 } * 1024 * 1024 * 1024;
 const DESKTOP_MAX_INFLIGHT_BATCHES: usize = 256;
 const DESKTOP_MAX_RECLAIMABLE_POOL_BYTES: u64 = 256 * 1024 * 1024;
-const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = 65_536;
+const DESKTOP_MAX_BINDLESS_DESCRIPTORS: u32 = if cfg!(target_os = "ios") { 65_536 } else { 131_072 };
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport;
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
 type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 
 // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
@@ -61,7 +61,7 @@ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 #[repr(C)]
 struct NmPm4EmitConfig {
     max_dwords_per_ib: u32,
@@ -81,7 +81,7 @@ struct NmPm4Ib2Patch {
     ib2_word_count: u32,
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 #[repr(C)]
 struct NmPm4SegmentedResult {
     words: *mut u32,
@@ -107,14 +107,25 @@ struct NmPm4SegmentedResult {
     _pad6: u32,
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+#[repr(C)]
+struct NmPm4EmitFailure {
+    command_index: u32,
+    opcode: u32,
+    pass_id: u32,
+    stage: *const core::ffi::c_char,
+    details: [u32; 4],
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
 unsafe extern "C" {
-    fn nm_pm4_a740_emit_batch_inprocess(
+    fn nm_pm4_a740_emit_batch_inprocess_with_failure(
         batch_bytes: *const u8,
         batch_len: usize,
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         out_result: *mut NmPm4SegmentedResult,
+        failure: *mut NmPm4EmitFailure,
     ) -> i32;
     fn nm_pm4_a740_result_free(result: *mut NmPm4SegmentedResult);
     fn nm_pm4_a740_compile_pso_draw_state(
@@ -338,24 +349,8 @@ impl DeviceInner {
         }
     }
 
-    /// 0-trap proactive retirement of GPU-completed fences via the RO shared status page so
-    /// deferred view/slab slices and root BOs retire immediately without kernel wait traps.
-    fn poll_status_page_retire(&mut self) {
-        if self.submitted_fences.is_empty() || !self.backend.status_page_active() {
-            return;
-        }
-        let mut max_retired: Option<(u64, NmFenceToken)> = None;
-        for (&val, &ftok) in &self.submitted_fences {
-            if self.backend.status_page_fence_retired(ftok) {
-                max_retired = Some((val, ftok));
-            } else {
-                break;
-            }
-        }
-        if let Some((val, ftok)) = max_retired {
-            self.retire_completed_fences_up_to(val, ftok);
-        }
-    }
+    /// Disabled proactive status-page retirement during BO destroy; retirement runs on explicit fence wait.
+    fn poll_status_page_retire(&mut self) {}
 
     fn retire_completed_fences_up_to(&mut self, fence_value: u64, fallback_fence: NmFenceToken) {
         let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
@@ -480,14 +475,14 @@ pub extern "C" fn nm_v2_device_create(
         unsafe {
             *out_dev = core::ptr::null_mut();
         }
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         let transport = match backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport::open(
             accelerator_port,
         ) {
             Ok(t) => t,
             Err(_) => return NM_V2_ERR_BACKEND,
         };
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
         let transport = {
             let _ = accelerator_port;
             backend_xnu_adreno::transport::MockXnuTransport::default()
@@ -1173,13 +1168,30 @@ fn resource_create_view_impl(
                     && view_size_bytes >= ls
                     && (view_size_bytes % ls) == 0
             });
+        let d32fs8_plane_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
+            && parent_desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+            && (pixel_format == PixelFormat::Stencil8 as u16
+                || pixel_format == PixelFormat::Depth32Float as u16)
+            && width == parent_desc.width
+            && height == parent_desc.height
+            && (byte_offset & 4095) == 0
+            && view_size_bytes > 0
+            && metal_plan::compute_tiled63_layout(
+                width,
+                height,
+                pixel_format,
+                parent_samples,
+                1,
+            )
+            .is_some_and(|p| p.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(p.layer_size));
         if view_layout != parent_desc.layout
-            || (!full_surface_ok && !tiled63_slice_ok)
-            || width != parent_desc.width
-            || height != parent_desc.height
-            || stride_bytes != parent_desc.stride_bytes
-            || parent_bpp == 0
-            || view_bpp != parent_bpp
+            || (!d32fs8_plane_ok
+                && ((!full_surface_ok && !tiled63_slice_ok)
+                    || width != parent_desc.width
+                    || height != parent_desc.height
+                    || stride_bytes != parent_desc.stride_bytes
+                    || parent_bpp == 0
+                    || view_bpp != parent_bpp))
         {
             g.last_error = format!(
                 "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpp={}/{}",
@@ -1846,7 +1858,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         let mrt_pl = ext.map(|e| e.to_payload());
         drop(g);
 
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         {
             let st = unsafe {
                 nm_pm4_a740_compile_pso_draw_state(
@@ -1865,7 +1877,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
                 NM_V2_ERR_EMIT
             }
         }
-        #[cfg(not(all(target_os = "macos", not(test))))]
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test))))]
         {
             let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
@@ -5498,7 +5510,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 }
             }
             if (f & NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER) != 0 {
-                p.explicit_barrier_ex(true, true, true);
+                p.explicit_barrier_ex(true, true, false);
             }
             if (f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0 {
                 if p.draw_primitives(
@@ -5952,7 +5964,7 @@ fn batch_commit_impl(
         }
 
         // Emit A740/A750 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in host CI tests).
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         let fence = {
             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
@@ -5990,19 +6002,38 @@ fn batch_commit_impl(
                 ib2_patch_count: 0,
                 _pad6: 0,
             };
+            let mut failure = NmPm4EmitFailure {
+                command_index: u32::MAX,
+                opcode: 0,
+                pass_id: 0,
+                stage: core::ptr::null(),
+                details: [0; 4],
+            };
             let rc = unsafe {
-                nm_pm4_a740_emit_batch_inprocess(
+                nm_pm4_a740_emit_batch_inprocess_with_failure(
                     frozen.batch_bytes.as_ptr(),
                     frozen.batch_bytes.len(),
                     as_gen,
                     &cfg,
                     &mut seg_res,
+                    &mut failure,
                 )
             };
             if rc != 0 {
+                let stage = if failure.stage.is_null() {
+                    std::borrow::Cow::Borrowed("emitter entry")
+                } else {
+                    // The emitter supplies a static, null-terminated stage name.
+                    unsafe { std::ffi::CStr::from_ptr(failure.stage) }.to_string_lossy()
+                };
                 g.last_error = format!(
-                    "nm_pm4_a740_emit_batch_inprocess status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                    "PM4 status={} cmd_index={} opcode={} pass={} stage={} details={:?} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
                     rc,
+                    failure.command_index,
+                    failure.opcode,
+                    failure.pass_id,
+                    stage,
+                    failure.details,
                     frozen.batch_bytes.len(),
                     frozen.command_count,
                     frozen.leases.len(),
@@ -6112,7 +6143,7 @@ fn batch_commit_impl(
             }
         };
 
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
         let fence = {
             let nop = [0x7010_0001u32, 0u32];
             match g
@@ -6189,7 +6220,7 @@ pub extern "C" fn nm_v2_wait_fence(
         // On macOS Tunnel mode, check R2-1 0-trap RO shared status page first; if still pending,
         // sleep inside kernel WAIT_FENCE WITHOUT holding `d.inner` so background completion
         // threads never starve main-thread alloc/commit calls (#179.4).
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         {
             let wait_info = {
                 let Ok(mut g) = d.inner.lock() else {
@@ -6323,7 +6354,7 @@ pub extern "C" fn nm_v2_wait_fence(
             }
         }
 
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
         {
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
@@ -6379,10 +6410,30 @@ pub extern "C" fn nm_v2_required_linear_bytes_per_row_msaa(
     metal_plan::required_linear_bytes_per_row_msaa(pixel_format, width, sample_count)
 }
 
-/// Exact bytes per pixel for a schema `PixelFormat` code (`0` if unsupported/unknown).
+/// Exact bytes per pixel for a schema `PixelFormat` code (`0` if unsupported/unknown or BC).
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_bytes_per_pixel(pixel_format: u16) -> u32 {
     metal_plan::bytes_per_pixel(pixel_format)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_is_bc_format(pixel_format: u16) -> u32 {
+    if metal_plan::is_bc_format(pixel_format) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_block_size_bytes(pixel_format: u16) -> u32 {
+    metal_plan::block_size_bytes(pixel_format)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_block_width(pixel_format: u16) -> u32 {
+    metal_plan::block_width(pixel_format)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_block_height(pixel_format: u16) -> u32 {
+    metal_plan::block_height(pixel_format)
 }
 
 /// Maps Apple `MTLPixelFormat` numeric code -> `PixelFormat` schema code.
@@ -6436,6 +6487,20 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         123 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGBA32Uint
         124 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGBA32Sint
         125 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGBA32Float
+        130 => PixelFormat::Bc1Rgba as u16,             // MTLPixelFormatBC1_RGBA
+        131 => PixelFormat::Bc1RgbaSrgb as u16,         // MTLPixelFormatBC1_RGBA_sRGB
+        132 => PixelFormat::Bc2Rgba as u16,             // MTLPixelFormatBC2_RGBA
+        133 => PixelFormat::Bc2RgbaSrgb as u16,         // MTLPixelFormatBC2_RGBA_sRGB
+        134 => PixelFormat::Bc3Rgba as u16,             // MTLPixelFormatBC3_RGBA
+        135 => PixelFormat::Bc3RgbaSrgb as u16,         // MTLPixelFormatBC3_RGBA_sRGB
+        140 => PixelFormat::Bc4RUnorm as u16,           // MTLPixelFormatBC4_RUnorm
+        141 => PixelFormat::Bc4RSnorm as u16,           // MTLPixelFormatBC4_RSnorm
+        142 => PixelFormat::Bc5RgUnorm as u16,          // MTLPixelFormatBC5_RGUnorm
+        143 => PixelFormat::Bc5RgSnorm as u16,          // MTLPixelFormatBC5_RGSnorm
+        150 => PixelFormat::Bc6hRgbFloat as u16,        // MTLPixelFormatBC6H_RGBFloat
+        151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
+        152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
+        153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
@@ -10788,7 +10853,7 @@ mod tests {
                 0,
             );
         }
-        // Retry nm_v2_resource_destroy_ex -> 0-trap status-page poll immediately frees the view!
+        // Destroy must keep the lease until the command buffer's explicit fence wait.
         dstat = 99;
         assert_eq!(
             nm_v2_resource_destroy_ex(
@@ -10801,7 +10866,8 @@ mod tests {
             ),
             NM_V2_OK
         );
-        assert_eq!(dstat, NM_V2_DESTROY_FREED);
+        assert_eq!(dstat, NM_V2_DESTROY_PENDING);
+        assert_eq!(nm_v2_wait_fence(dev, fence0, 1_000_000), NM_V2_OK);
         nm_v2_batch_destroy(b0);
 
         // 2. Verify OPT-NM1: 1x color pass with fs_flags fb_fetch_mask + fb_fetch_only barrier
@@ -11280,7 +11346,7 @@ mod tests {
         }
         nm_v2_batch_destroy(b_tx);
 
-        // 5. Commit a bundled batch and verify 0-trap `nm_v2_resource_try_retire_for_reuse` + `reset_ubwc_flags`!
+        // 5. A bundled batch stays ineligible for reuse until explicit fence retirement.
         let mut b_commit: *mut NmV2CommandBatch = core::ptr::null_mut();
         assert_eq!(nm_v2_batch_create(dev, &mut b_commit), NM_V2_OK);
         assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b_commit, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
@@ -11310,7 +11376,10 @@ mod tests {
             );
         }
         assert_eq!(nm_v2_resource_try_retire_for_reuse(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags, &mut reusable), NM_V2_OK);
-        assert_eq!(reusable, 1, "retired RT MUST become reusable in 0 kernel traps via status page");
+        assert_eq!(reusable, 0, "status page progress alone does not release the resource lease");
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        assert_eq!(nm_v2_resource_try_retire_for_reuse(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags, &mut reusable), NM_V2_OK);
+        assert_eq!(reusable, 1, "RT becomes reusable after explicit fence retirement");
         assert_eq!(
             nm_v2_resource_reset_ubwc_flags(
                 dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags,

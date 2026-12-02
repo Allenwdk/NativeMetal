@@ -58,6 +58,7 @@ constexpr uint32_t NM_CS_REFLECT_BINDLESS_UBO   = 1u << 4;
 constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
 constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
 constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
+constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
 
 struct PersistentComputeState {
     bool valid = false;
@@ -70,6 +71,7 @@ struct PersistentComputeState {
     uint32_t shared_size_blocks = 1; // 5-bit encoded SP_CS_CNTL_1.SHARED_SIZE: (N+1)*1 KiB (1 = 2 KiB, 31 = 32 KiB)
     bool thread128 = true;
     bool early_preamble = false;
+    bool round_robin_mode = false;
     bool bindless_tex = false;
     bool bindless_samp = false;
     bool bindless_uav = true;
@@ -98,6 +100,7 @@ struct PersistentComputeState {
 };
 
 struct SegmentedBatch {
+    uint32_t chip_id = NM_ADRENO740_CHIP_ID;
     std::vector<uint32_t> words;
     std::vector<NmIbSegmentDesc> segments;
     std::vector<NmResourceToken> bo_refs;
@@ -187,6 +190,7 @@ public:
     NmEmitStatus ensure_a740_3d_static_init();
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
+    [[nodiscard]] uint32_t sysmem_color_ccu_offset() const;
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
 
     // Adreno 750 (a7xx_gen3, has_gmem_vpc_attr_buf = true) VPC/PC attr-buf GMEM configuration
@@ -200,7 +204,10 @@ public:
     NmEmitStatus finish(SegmentedBatch &out);
 
 private:
-    static constexpr uint32_t kPostBarrierReserveDwords = 6;
+    static constexpr uint32_t kPostBarrierReserveDwords = 24;
+    uint32_t post_barrier_reserve_dwords() const {
+        return limits_.emit_ib1_preamble ? kPostBarrierReserveDwords : 0u;
+    }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 386;

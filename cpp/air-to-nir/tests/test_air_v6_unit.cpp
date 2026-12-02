@@ -1633,8 +1633,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v13-a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v13-a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v15-uke+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v15-uke compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -1752,6 +1752,56 @@ bool test_v10_median3_intrinsics(struct ir3_compiler *ir3) {
     }
     std::printf("[PASS] v10 median3 air.fast_fmedian3.f32 + air.fmedian3.f16 + air.median3.{s,u}.i32 lowered cleanly (ir3=%zuB)\n",
                 res.ir3_bytes.size());
+    return true;
+}
+
+bool test_fast_sincos_outputs(struct ir3_compiler *ir3) {
+    ModBuilder mb;
+    const uint32_t tv = mb.t_void();
+    const uint32_t tf = mb.t_float();
+    const uint32_t ptr = mb.t_ptr(tf, 1);
+    const uint32_t intrinsic = mb.add_func("air.fast_sincos.f32", mb.t_fn(tf, {tf, ptr}), true);
+    const uint32_t entry = mb.add_func("sincos_outputs", mb.t_fn(tv, {ptr, ptr}), false);
+    mb.begin_func_body(entry, 1);
+    const auto &args = mb.mod.functions[entry].arg_value_ids;
+    AirInst load{};
+    load.kind = InstKind::Load;
+    load.type_id = tf;
+    load.operands = {args[0]};
+    const uint32_t value = mb.emit(entry, 0, load);
+    AirInst call{};
+    call.kind = InstKind::Call;
+    call.type_id = tf;
+    call.callee_val_id = mb.mod.functions[intrinsic].value_id;
+    call.operands = {value, args[1]};
+    const uint32_t sine = mb.emit(entry, 0, call);
+    AirInst store{};
+    store.kind = InstKind::Store;
+    store.type_id = tv;
+    store.operands = {args[0], sine};
+    mb.emit(entry, 0, store, false);
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    mb.emit(entry, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[entry].value_id;
+    ep.func_name = "sincos_outputs";
+    ep.reqd_workgroup_size[0] = 64;
+    ep.reqd_workgroup_size[1] = ep.reqd_workgroup_size[2] = 1;
+    ep.inputs = {make_buf_arg(0, 0, 1, 0, 4), make_buf_arg(1, 1, 1, 0, 4)};
+    LoweringOptions opts;
+    opts.capture_nir = true;
+    const auto result = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (result.status != NM_AIR_OK || result.ir3_bytes.empty() ||
+        result.nir_text.find("fsin") == std::string::npos ||
+        result.nir_text.find("fcos") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] fast_sincos outputs: %s\n", result.error_detail.c_str());
+        return false;
+    }
+    std::printf("[PASS] fast_sincos returns sine and writes cosine\n");
     return true;
 }
 
@@ -2300,6 +2350,7 @@ int main() {
     if (!test_v9_ssbo_no8bit_and_unaligned(ir3)) ++failures;
     if (!test_v10_constant_buffer_size_routing(ir3)) ++failures;
     if (!test_v10_median3_intrinsics(ir3)) ++failures;
+    if (!test_fast_sincos_outputs(ir3)) ++failures;
     if (!test_v10_local_alloca_dyn_ptr_load_and_store(ir3)) ++failures;
     if (!test_v10_ptr_prepass_extensions(ir3)) ++failures;
     if (!test_get_num_samples(ir3)) ++failures;

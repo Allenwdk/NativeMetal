@@ -71,11 +71,20 @@ void parse_struct_type_info(const AirModule &mod,
                             const AirMetadata &sti,
                             uint32_t base_offset,
                             std::vector<AirArgBufField> &out_fields,
-                            int depth = 0) {
+                            int depth = 0,
+                            uint32_t base_location = 0) {
     if (depth > 8 || sti.kind != MdKind::Node) return;
     const auto &ops = sti.operands;
     size_t j = 0;
     while (j < ops.size()) {
+        const AirMetadata *nested = nullptr;
+        std::string prefix;
+        if (j + 1 < ops.size() && md_is_string(mod, ops[j], prefix) &&
+            prefix == "air.struct_type_info") {
+            // AIR puts a nested layout before the field it describes.
+            nested = get_md(mod, ops[j + 1]);
+            j += 2;
+        }
         uint64_t bo = 0, bs = 0, fl = 0;
         std::string tn, fn;
         if (j + 4 < ops.size() &&
@@ -85,17 +94,20 @@ void parse_struct_type_info(const AirModule &mod,
             md_is_string(mod, ops[j + 3], tn) &&
             md_is_string(mod, ops[j + 4], fn)) {
             j += 5;
+            if (bo > UINT32_MAX - base_offset || bs > UINT32_MAX) return;
             AirArgBufField f;
             f.byte_offset = base_offset + static_cast<uint32_t>(bo);
             f.byte_size = static_cast<uint32_t>(bs);
             f.type_name = tn;
             f.field_name = fn;
-            bool nested_only = false;
+            uint64_t first_location = 0;
             while (j < ops.size()) {
                 std::string tag;
                 if (!md_is_string(mod, ops[j], tag)) break;
+                if (tag == "air.struct_type_info") break;
                 if (tag == "air.indirect_argument" && j + 1 < ops.size()) {
                     const AirMetadata *fmd = get_md(mod, ops[j + 1]);
+                    md_is_uint(mod, ops[j + 1], first_location);
                     j += 2;
                     if (fmd && fmd->kind == MdKind::Node) {
                         AirArgMeta sub = parse_arg_node(mod, *fmd);
@@ -110,19 +122,18 @@ void parse_struct_type_info(const AirModule &mod,
                         f.tex_array = sub.tex_array;
                         f.tex_depth = sub.tex_depth;
                     }
-                } else if (tag == "air.struct_type_info" && j + 1 < ops.size()) {
-                    const AirMetadata *sub_sti = get_md(mod, ops[j + 1]);
-                    j += 2;
-                    if (sub_sti && sub_sti->kind == MdKind::Node) {
-                        parse_struct_type_info(mod, *sub_sti, f.byte_offset, out_fields, depth + 1);
-                        nested_only = true;
-                    }
                 } else {
                     // Unrecognized metadata pair or flag
                     ++j;
                 }
             }
-            if (!nested_only) {
+            if (nested && nested->kind == MdKind::Node) {
+                if (first_location > UINT32_MAX - base_location) return;
+                parse_struct_type_info(mod, *nested, f.byte_offset, out_fields, depth + 1,
+                                       base_location + static_cast<uint32_t>(first_location));
+            } else {
+                if (f.location_index > UINT32_MAX - base_location) return;
+                f.location_index += base_location;
                 out_fields.push_back(std::move(f));
             }
         } else {
@@ -465,15 +476,21 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
             const AirMetadata *extra = get_md(mod, entry_md->operands[k]);
             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
             std::string tag;
-            if (md_is_string(mod, extra->operands[0], tag) &&
-                tag == "air.reqd_workgroup_size" && extra->operands.size() >= 4) {
-                uint64_t x = 0, y = 0, z = 0;
-                if (md_is_uint(mod, extra->operands[1], x) &&
-                    md_is_uint(mod, extra->operands[2], y) &&
-                    md_is_uint(mod, extra->operands[3], z)) {
-                    ep.reqd_workgroup_size[0] = static_cast<uint32_t>(x);
-                    ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
-                    ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
+            if (md_is_string(mod, extra->operands[0], tag)) {
+                if (tag == "air.reqd_workgroup_size" && extra->operands.size() >= 4) {
+                    uint64_t x = 0, y = 0, z = 0;
+                    if (md_is_uint(mod, extra->operands[1], x) &&
+                        md_is_uint(mod, extra->operands[2], y) &&
+                        md_is_uint(mod, extra->operands[3], z)) {
+                        ep.reqd_workgroup_size[0] = static_cast<uint32_t>(x);
+                        ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
+                        ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
+                    }
+                } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
+                    uint64_t max_t = 0;
+                    if (md_is_uint(mod, extra->operands[1], max_t) && max_t > 0 && max_t <= 1024) {
+                        ep.max_total_threads_per_threadgroup = static_cast<uint32_t>(max_t);
+                    }
                 }
             }
         }
