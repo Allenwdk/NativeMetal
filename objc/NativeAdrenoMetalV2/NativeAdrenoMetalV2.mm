@@ -13,6 +13,14 @@
 #if !TARGET_OS_IOS
 #include <mach/mach_vm.h>
 #else
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+#include <AppleTextureEncoder.h>
+#import <CoreGraphics/CGDataProvider.h>
+#import <CoreGraphics/CGImage.h>
+#import <ImageIO/CGImageDestination.h>
+#import <ImageIO/CGImageProperties.h>
+#include "UkeWallpaperPixels.h"
+#endif
 #include <libkern/OSCacheControl.h>
 #include <ptrauth.h>
 #include <sys/sysctl.h>
@@ -843,10 +851,296 @@ static void nm_v2_configure_uke_pacing() {
     }));
 }
 
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+static bool nm_v2_uke_trace_wallpaper() {
+    const char *name = getprogname();
+    return name && (!strcmp(name, "MercuryPosterExtension") ||
+                    !strcmp(name, "SpringBoard") || !strcmp(name, "PosterBoard"));
+}
+
+static bool nm_v2_uke_wallpaper_abi(Method method, const char *encoding) {
+    return method && !strcmp(method_getTypeEncoding(method), encoding);
+}
+
+static bool nm_v2_uke_wallpaper_encode_memory(const char *label, CGImageRef image,
+                                               NSString *type, NSDictionary *destinationOptions,
+                                               NSDictionary *imageOptions) {
+    using Finalize = bool (*)(CGImageDestinationRef, CFErrorRef *);
+    static const auto finalize =
+        reinterpret_cast<Finalize>(dlsym(RTLD_DEFAULT, "CGImageDestinationFinalizeEx"));
+    if (!finalize) return false;
+
+    NSMutableData *output = [NSMutableData data];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)output, (__bridge CFStringRef)type, 1,
+        (__bridge CFDictionaryRef)destinationOptions);
+    if (!destination) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper ATX %{public}s: destination creation failed", label);
+        return false;
+    }
+    CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)imageOptions);
+    CFErrorRef error = nullptr;
+    const bool saved = finalize(destination, &error);
+    CFRelease(destination);
+    NSError *detail = CFBridgingRelease(error);
+    id cause = detail.userInfo[NSUnderlyingErrorKey];
+    NSError *underlying = [cause isKindOfClass:[NSError class]] ? cause : nil;
+    os_log(OS_LOG_DEFAULT,
+           "NativeMetal wallpaper ATX %{public}s: saved=%u bytes=%lu domain=%{public}@ code=%ld underlying=%{public}@/%ld detail=%{public}@",
+           label, saved ? 1u : 0u, (unsigned long)output.length, detail.domain, (long)detail.code,
+           underlying.domain, (long)underlying.code, detail.localizedFailureReason ?: detail.localizedDescription);
+    return saved;
+}
+
+static NSString *const kUkeWallpaperCapturedSurface = @"org.unixnu.NativeMetal.wallpaper.capture";
+
+static NSData *nm_v2_uke_wallpaper_copy_surface(IOSurfaceRef surface, size_t width, size_t height, size_t stride) {
+    if (!surface) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper readback: capture surface unavailable");
+        return nil;
+    }
+    const IOSurfaceID surfaceID = IOSurfaceGetID(surface);
+    if (IOSurfaceGetPixelFormat(surface) != 0x42475241 || IOSurfaceGetPlaneCount(surface) > 1 ||
+        IOSurfaceGetWidth(surface) != width || IOSurfaceGetHeight(surface) != height ||
+        IOSurfaceGetBytesPerRow(surface) != stride || !width || !height || width > stride / 4 ||
+        height > (32u * 1024u * 1024u) / stride || height > IOSurfaceGetAllocSize(surface) / stride) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper readback: surface=%u layout mismatch", surfaceID);
+        return nil;
+    }
+    const IOReturn status = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+    if (status != kIOReturnSuccess) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper readback: surface=%u lock=0x%x",
+                     surfaceID, unsigned(status));
+        return nil;
+    }
+    const void *base = IOSurfaceGetBaseAddress(surface);
+    NSData *data = base ? [NSData dataWithBytes:base length:height * stride] : nil;
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    os_log(OS_LOG_DEFAULT, "NativeMetal wallpaper readback: surface=%u bytes=%zu", surfaceID, size_t(data.length));
+    return data;
+}
+
+static void nm_v2_uke_wallpaper_test_ate(NSData *pixels, size_t width, size_t height, size_t stride) {
+    const auto create = reinterpret_cast<decltype(&at_encoder_create)>(dlsym(RTLD_DEFAULT, "at_encoder_create"));
+    const auto compress = reinterpret_cast<decltype(&at_encoder_compress_texels)>(
+        dlsym(RTLD_DEFAULT, "at_encoder_compress_texels"));
+    if (!create || !compress) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper libate: borrowed symbols unavailable");
+        return;
+    }
+    at_encoder_t encoder = create(at_texel_format_bgra8_unorm, at_alpha_premultiplied,
+                                   at_block_format_astc_4x4_ldr, at_alpha_premultiplied, nullptr);
+    if (!encoder) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper libate: encoder creation failed");
+        return;
+    }
+    os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper libate: encoder created");
+    const size_t row = ((width + 3) / 4) * 16;
+    const size_t size = row * ((height + 3) / 4);
+    void *blocks = nullptr;
+    if (posix_memalign(&blocks, 16, size) != 0) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper libate: destination allocation failed");
+        return;
+    }
+    const at_texel_region_t source{const_cast<void *>(pixels.bytes),
+        {uint32_t(width), uint32_t(height), 1}, stride, 0};
+    const at_block_buffer_t destination{blocks, row, size};
+    const float status = compress(encoder, &source, &destination, 0.0f, at_flags_default);
+    os_log(OS_LOG_DEFAULT, "NativeMetal wallpaper libate: status=%.8f block-row=%zu block-bytes=%zu",
+           double(status), row, size);
+    free(blocks);
+}
+
+// ImageIO reaches the pixels through CGDataProviderCopyData in
+// IIOImagePixelDataProvider::getBytesDataProvider, not through the IOSurface directly.
+static NSData *nm_v2_uke_wallpaper_probe_provider(CGImageRef image, size_t height, size_t stride) {
+    // writeASTCData derives the libate texel format from the colour space model;
+    // a model other than RGB/monochrome yields at_texel_format_invalid and a NULL encoder.
+    CGColorSpaceRef space = CGImageGetColorSpace(image);
+    os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper ATX colorspace: model=%ld name=%{public}@",
+                 space ? (long)CGColorSpaceGetModel(space) : -1L,
+                 space ? (__bridge NSString *)CGColorSpaceGetName(space) : nil);
+    CGDataProviderRef provider = CGImageGetDataProvider(image);
+    if (!provider) {
+        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper ATX provider: unavailable");
+        return nil;
+    }
+    CFDataRef data = CGDataProviderCopyData(provider);
+    os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper ATX provider: bytes=%zu expected=%zu",
+                 data ? (size_t)CFDataGetLength(data) : 0, height * stride);
+    return CFBridgingRelease(data);
+}
+
+static void nm_v2_uke_wallpaper_compare_providers(id encoder, CGImageRef image, int64_t orientation,
+                                                  IOSurfaceRef surface) {
+    if (!image) return;
+    Class encoderClass = object_getClass(encoder);
+    const SEL formatSel = sel_registerName("format");
+    if (!nm_v2_uke_wallpaper_abi(class_getInstanceMethod(encoderClass, formatSel), "@16@0:8")) return;
+    const auto objectMethod = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+    id format = objectMethod(encoder, formatSel);
+    Class formatClass = object_getClass(format);
+    const SEL typeSel = sel_registerName("typeIdentifier");
+    const SEL extensionSel = sel_registerName("filenameExtension");
+    const SEL destinationOptionsSel = sel_registerName("resolveDestinationOptionsForImage:");
+    const SEL addOptionsSel = sel_registerName("resolveAddImageOptionsForImage:");
+    if (!formatClass ||
+        !nm_v2_uke_wallpaper_abi(class_getInstanceMethod(formatClass, typeSel), "@16@0:8") ||
+        !nm_v2_uke_wallpaper_abi(class_getInstanceMethod(formatClass, extensionSel), "@16@0:8") ||
+        !nm_v2_uke_wallpaper_abi(class_getInstanceMethod(formatClass, destinationOptionsSel), "@24@0:8^{CGImage=}16") ||
+        !nm_v2_uke_wallpaper_abi(class_getInstanceMethod(formatClass, addOptionsSel), "@24@0:8^{CGImage=}16") ||
+        ![objectMethod(format, extensionSel) isEqualToString:@"atx"]) return;
+
+    const auto optionsMethod = reinterpret_cast<id (*)(id, SEL, CGImageRef)>(objc_msgSend);
+    NSString *type = objectMethod(format, typeSel);
+    NSDictionary *destinationOptions = optionsMethod(format, destinationOptionsSel, image);
+    NSDictionary *addOptions = optionsMethod(format, addOptionsSel, image);
+    if (![type isKindOfClass:[NSString class]] ||
+        (destinationOptions && ![destinationOptions isKindOfClass:[NSDictionary class]]) ||
+        (addOptions && ![addOptions isKindOfClass:[NSDictionary class]])) return;
+    NSMutableDictionary *imageOptions = addOptions ? [addOptions mutableCopy] : [NSMutableDictionary dictionary];
+    if (orientation != 0) {
+        const uint8_t exif[] = {1, 3, 8, 6, 2, 4, 5, 7};
+        const uint8_t encoded = orientation > 0 && orientation < int64_t(sizeof(exif)) ? exif[orientation] : 1;
+        imageOptions[(__bridge NSString *)kCGImagePropertyOrientation] = @(encoded);
+    }
+    static std::atomic<bool> compared{false};
+    if (compared.exchange(true, std::memory_order_relaxed)) return;
+
+    const size_t width = CGImageGetWidth(image);
+    const size_t height = CGImageGetHeight(image);
+    const size_t stride = CGImageGetBytesPerRow(image);
+    constexpr CGBitmapInfo bgra =
+        CGBitmapInfo(kCGBitmapByteOrder32Little) | CGBitmapInfo(kCGImageAlphaPremultipliedFirst);
+    if (CGImageGetBitmapInfo(image) != bgra || CGImageGetBitsPerPixel(image) != 32) return;
+    NSData *pixels = nm_v2_uke_wallpaper_copy_surface(surface, width, height, stride);
+    // Mercury exits as soon as the save returns, so an async probe never finishes.
+    {
+        @autoreleasepool {
+            const bool original = nm_v2_uke_wallpaper_encode_memory(
+                "capture-provider", image, type, destinationOptions, imageOptions);
+            if (!original) {
+                nm_v2_uke_wallpaper_encode_memory("png-control", image, @"public.png", nil, nil);
+            }
+            NSData *sample = pixels;
+            if (!original) {
+                NSData *provided = nm_v2_uke_wallpaper_probe_provider(image, height, stride);
+                if (!sample) sample = provided;
+            }
+            if (sample && !original) nm_v2_uke_wallpaper_test_ate(sample, width, height, stride);
+            if (sample) {
+                const auto phase = uke_wallpaper::measure_bgra(static_cast<const uint8_t *>(sample.bytes),
+                                                               width, height, stride);
+                os_log(OS_LOG_DEFAULT,
+                       "NativeMetal wallpaper capture pixels: x_even=%llu x_odd=%llu y_even=%llu y_odd=%llu",
+                       (unsigned long long)phase.x[0], (unsigned long long)phase.x[1],
+                       (unsigned long long)phase.y[0], (unsigned long long)phase.y[1]);
+                if (!original) {
+                    CGDataProviderRef owned = CGDataProviderCreateWithCFData((__bridge CFDataRef)sample);
+                    CGImageRef copy = owned ? CGImageCreate(
+                        width, height, CGImageGetBitsPerComponent(image),
+                        CGImageGetBitsPerPixel(image), stride, CGImageGetColorSpace(image),
+                        CGImageGetBitmapInfo(image), owned, CGImageGetDecode(image),
+                        CGImageGetShouldInterpolate(image), CGImageGetRenderingIntent(image)) : nullptr;
+                    if (copy) {
+                        nm_v2_uke_wallpaper_encode_memory(
+                            "owned-provider", copy, type, destinationOptions, imageOptions);
+                        CGImageRelease(copy);
+                    } else {
+                        os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper ATX owned-provider: image creation failed");
+                    }
+                    if (owned) CGDataProviderRelease(owned);
+                }
+            }
+        }
+    }
+}
+
+static void nm_v2_uke_install_wallpaper_trace() {
+    if (!nm_v2_uke_trace_wallpaper()) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!objc_lookUpClass("PUIImageEncoder")) {
+            dlopen("/System/Library/PrivateFrameworks/PosterUIFoundation.framework/PosterUIFoundation",
+                   RTLD_LAZY | RTLD_LOCAL);
+        }
+        Class builder = objc_lookUpClass("PUIPosterSnapshotBundleBuilder");
+        Class encoder = objc_lookUpClass("PUIImageEncoder");
+        SEL captureSelector = sel_registerName("captureSurface:sceneSettings:forLevelSet:persistenceScale:error:");
+        SEL saveSelector = sel_registerName("saveImage:orientation:error:");
+        Method capture = builder ? class_getInstanceMethod(builder, captureSelector) : nullptr;
+        Method save = encoder ? class_getInstanceMethod(encoder, saveSelector) : nullptr;
+        if (nm_v2_uke_wallpaper_abi(capture, "B56@0:8@16@24@32d40o^@48")) {
+            using Capture = BOOL (*)(id, SEL, id, id, id, double, NSError *__autoreleasing *);
+            const auto original = reinterpret_cast<Capture>(method_getImplementation(capture));
+            method_setImplementation(capture, imp_implementationWithBlock(
+                ^BOOL(id self, id object, id settings, id levelSet, double scale,
+                      NSError *__autoreleasing *error) {
+                    static std::atomic<unsigned> samples{0};
+                    if (object && samples.fetch_add(1, std::memory_order_relaxed) < 12) {
+                        CFTypeRef ref = (__bridge CFTypeRef)object;
+                        if (CFGetTypeID(ref) == IOSurfaceGetTypeID()) {
+                            IOSurfaceRef surface = (__bridge IOSurfaceRef)object;
+                            os_log(OS_LOG_DEFAULT,
+                                   "NativeMetal wallpaper capture: surface=%u size=%zux%zu row=%zu fourcc=%08x scale=%.2f",
+                                   IOSurfaceGetID(surface), IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+                                   IOSurfaceGetBytesPerRow(surface), IOSurfaceGetPixelFormat(surface), scale);
+                        } else {
+                            os_log(OS_LOG_DEFAULT, "NativeMetal wallpaper capture: class=%{public}s scale=%.2f",
+                                   object_getClassName(object), scale);
+                        }
+                    }
+                    const BOOL captured = original(self, captureSelector, object, settings, levelSet, scale, error);
+                    if (captured && object && CFGetTypeID((__bridge CFTypeRef)object) == IOSurfaceGetTypeID()) {
+                        NSThread.currentThread.threadDictionary[kUkeWallpaperCapturedSurface] = object;
+                    }
+                    return captured;
+                }));
+        } else {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper capture ABI=%{public}s",
+                         capture ? method_getTypeEncoding(capture) : "missing");
+        }
+        if (!nm_v2_uke_wallpaper_abi(save, "@40@0:8^{CGImage=}16q24^@32")) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper encoder ABI=%{public}s",
+                         save ? method_getTypeEncoding(save) : "missing");
+            return;
+        }
+        using Save = id (*)(id, SEL, CGImageRef, int64_t, NSError *__autoreleasing *);
+        const auto original = reinterpret_cast<Save>(method_getImplementation(save));
+        auto width = reinterpret_cast<size_t (*)(CGImageRef)>(dlsym(RTLD_DEFAULT, "CGImageGetWidth"));
+        auto height = reinterpret_cast<size_t (*)(CGImageRef)>(dlsym(RTLD_DEFAULT, "CGImageGetHeight"));
+        auto bytesPerRow = reinterpret_cast<size_t (*)(CGImageRef)>(dlsym(RTLD_DEFAULT, "CGImageGetBytesPerRow"));
+        auto bitsPerComponent = reinterpret_cast<size_t (*)(CGImageRef)>(dlsym(RTLD_DEFAULT, "CGImageGetBitsPerComponent"));
+        auto bitmapInfo = reinterpret_cast<CGBitmapInfo (*)(CGImageRef)>(dlsym(RTLD_DEFAULT, "CGImageGetBitmapInfo"));
+        if (!width || !height || !bytesPerRow || !bitsPerComponent || !bitmapInfo) return;
+        method_setImplementation(save, imp_implementationWithBlock(
+            ^id(id self, CGImageRef image, int64_t orientation, NSError *__autoreleasing *error) {
+                NSMutableDictionary *threadData = NSThread.currentThread.threadDictionary;
+                id surface = threadData[kUkeWallpaperCapturedSurface];
+                [threadData removeObjectForKey:kUkeWallpaperCapturedSurface];
+                id saved = original(self, saveSelector, image, orientation, error);
+                static std::atomic<unsigned> samples{0};
+                if (image && samples.fetch_add(1, std::memory_order_relaxed) < 12) {
+                    os_log(OS_LOG_DEFAULT, "NativeMetal wallpaper encode: image=%zux%zu row=%zu bpc=%zu bitmap=%08x saved=%d error=%ld",
+                           width(image), height(image), bytesPerRow(image), bitsPerComponent(image),
+                           unsigned(bitmapInfo(image)), saved ? 1 : 0,
+                           long(!saved && error ? [*error code] : 0));
+                }
+                if (!saved) nm_v2_uke_wallpaper_compare_providers(self, image, orientation,
+                                                                 (__bridge IOSurfaceRef)surface);
+                return saved;
+            }));
+    });
+}
+#endif
+
 __attribute__((constructor)) static void nm_v2_configure_uke_compositor() {
     // Honor process-local overrides from the client of Core Image.
     setenv("CI_ENABLE_MPS", nm_v2_boot_arg("ci-mps=1") ? "1" : "0", 0);
     if (nm_v2_is_backboard()) nm_v2_configure_uke_pacing();
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) setenv("IIO_LogPluginInfo", "1", 0);
+#endif
 }
 
 static void nm_v2_configure_uke_framebuffer(void) {
@@ -2033,6 +2327,9 @@ static constexpr uint64_t kNMV2IoSurfaceIdleTtlNs = 5000ULL * 1000ULL * 1000ULL;
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
     nm_v2_device_get_info(_dev, &_devInfo);
+#if TARGET_OS_IOS && defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (_devInfo.chip_id == NM_ADRENO732_CHIP_ID) nm_v2_uke_install_wallpaper_trace();
+#endif
     if (IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
     }
@@ -10147,9 +10444,9 @@ static uint32_t nm_v2_map_air_inline_addr(uint32_t a) {
 }
 
 static uint32_t nm_v2_map_air_inline_cmp(uint32_t c, uint32_t *enableOut) {
-    *enableOut = 1u;
+    // AIR compare_func 0 is "none" and 8 is "never"; neither samples a comparison.
+    *enableOut = (c >= 1u && c <= 7u) ? 1u : 0u;
     switch (c) {
-        case 0: return NM_COMPARE_NEVER;
         case 1: return NM_COMPARE_LESS;
         case 2: return NM_COMPARE_LESS_EQUAL;
         case 3: return NM_COMPARE_GREATER;
@@ -10157,9 +10454,7 @@ static uint32_t nm_v2_map_air_inline_cmp(uint32_t c, uint32_t *enableOut) {
         case 5: return NM_COMPARE_EQUAL;
         case 6: return NM_COMPARE_NOT_EQUAL;
         case 7: return NM_COMPARE_ALWAYS;
-        default:
-            *enableOut = 0u;
-            return NM_COMPARE_ALWAYS;
+        default: return NM_COMPARE_ALWAYS;
     }
 }
 
@@ -10925,6 +11220,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             NmA740SamplerDescParams sp{};
             sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
             sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+            if (nm_v2_uke_trace_wallpaper()) {
+                static std::atomic<unsigned> inlineSamples{0};
+                if (inlineSamples.fetch_add(1, std::memory_order_relaxed) < 24u) {
+                    os_log_error(OS_LOG_DEFAULT,
+                                 "NativeMetal wallpaper inline sampler: slot=%u raw=%016llx min=%u mag=%u mip=%u",
+                                 is.desc_slot, (unsigned long long)is.raw_state[0],
+                                 is.min_filter, is.mag_filter, is.mip_filter);
+                }
+            }
+#endif
             sp.mip_filter = is.mip_filter;
             sp.max_anisotropy = is.max_anisotropy ? is.max_anisotropy : 1u;
             sp.addr_s = nm_v2_map_air_inline_addr(is.address_s);
@@ -15355,6 +15661,22 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
     rp.render_width = derivedWidth;
     rp.render_height = derivedHeight;
     rp.sample_count = passSampleCount ? passSampleCount : 1u;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) {
+        static std::atomic<unsigned> passSamples{0};
+        if (passSamples.fetch_add(1, std::memory_order_relaxed) < 32u) {
+            NMV2Texture *rt = candidateResolveTextures[0];
+            os_log_error(OS_LOG_DEFAULT,
+                         "NativeMetal wallpaper pass: target=%ux%u explicit=%ux%u samples=%u colors=%u "
+                         "resolve=%zux%zu store=%u load=%u",
+                         derivedWidth, derivedHeight, (uint32_t)desc.renderTargetWidth,
+                         (uint32_t)desc.renderTargetHeight, rp.sample_count, activeColorCount,
+                         rt ? (size_t)rt->_desc.width : 0, rt ? (size_t)rt->_desc.height : 0,
+                         (unsigned)desc.colorAttachments[0].storeAction,
+                         (unsigned)desc.colorAttachments[0].loadAction);
+        }
+    }
+#endif
 
     // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
     // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
@@ -15999,6 +16321,20 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper() &&
+        (s->_desc.width != d->_desc.width || s->_desc.height != d->_desc.height ||
+         sourceLevel != destinationLevel)) {
+        static std::atomic<unsigned> blitSamples{0};
+        if (blitSamples.fetch_add(1, std::memory_order_relaxed) < 64u) {
+            os_log_error(OS_LOG_DEFAULT,
+                         "NativeMetal wallpaper blit: src=%zux%zu lvl=%lu dst=%zux%zu lvl=%lu copy=%zux%zu",
+                         (size_t)s->_desc.width, (size_t)s->_desc.height, (unsigned long)sourceLevel,
+                         (size_t)d->_desc.width, (size_t)d->_desc.height, (unsigned long)destinationLevel,
+                         (size_t)sourceSize.width, (size_t)sourceSize.height);
+        }
+    }
+#endif
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -17727,6 +18063,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (![texture isKindOfClass:[NMV2Texture class]]) return;
     NMV2Texture *t = (NMV2Texture *)texture;
     _boundTextures[index] = t;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) {
+        static std::atomic<unsigned> texSamples{0};
+        if (texSamples.fetch_add(1, std::memory_order_relaxed) < 24u) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper compute texture: idx=%lu %zux%zu fmt=%lu",
+                         (unsigned long)index, (size_t)[texture width], (size_t)[texture height],
+                         (unsigned long)[texture pixelFormat]);
+        }
+    }
+#endif
     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:t];
 }
 - (void)setTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
@@ -17743,6 +18089,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (![sampler isKindOfClass:[NMV2SamplerState class]]) return;
     NMV2SamplerState *s = (NMV2SamplerState *)sampler;
     _boundSamplers[index] = s;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) {
+        static std::atomic<unsigned> sampSamples{0};
+        if (sampSamples.fetch_add(1, std::memory_order_relaxed) < 24u) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper compute sampler: idx=%lu min=%u mag=%u mip=%u",
+                         (unsigned long)index, s->_params.min_filter, s->_params.mag_filter,
+                         s->_params.mip_filter);
+        }
+    }
+#endif
     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:s];
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
@@ -18915,6 +19271,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _slots->viewports[0] = viewport;
     _viewportCount = 1u;
     _viewportScissorDirty = YES;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) {
+        static std::atomic<unsigned> vpSamples{0};
+        if (vpSamples.fetch_add(1, std::memory_order_relaxed) < 32u) {
+            os_log_error(OS_LOG_DEFAULT,
+                         "NativeMetal wallpaper viewport: %.0fx%.0f origin=%.0f,%.0f target=%ux%u",
+                         viewport.width, viewport.height, viewport.originX, viewport.originY,
+                         _renderWidth, _renderHeight);
+        }
+    }
+#endif
 }
 
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
@@ -19159,6 +19526,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!t) return;
     if (_slots->vertexTextures[index] == t) return;
     _slots->vertexTextures[index] = t;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) {
+        static std::atomic<unsigned> texSamples{0};
+        if (texSamples.fetch_add(1, std::memory_order_relaxed) < 24u) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper vertex texture: idx=%lu %zux%zu fmt=%lu",
+                         (unsigned long)index, (size_t)[texture width], (size_t)[texture height],
+                         (unsigned long)[texture pixelFormat]);
+        }
+    }
+#endif
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
     else _vsTexMaskHi |= (1ULL << (index - 64u));
     nm_v2_cb_retain_fast(_cmdBuf, t);
@@ -19322,6 +19699,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!t) return;
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) {
+        static std::atomic<unsigned> texSamples{0};
+        if (texSamples.fetch_add(1, std::memory_order_relaxed) < 24u) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper bind texture: idx=%lu %zux%zu fmt=%lu",
+                         (unsigned long)index, (size_t)[texture width], (size_t)[texture height],
+                         (unsigned long)[texture pixelFormat]);
+        }
+    }
+#endif
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
     else _fsTexMaskHi |= (1ULL << (index - 64u));
     nm_v2_cb_retain_fast(_cmdBuf, t);
@@ -19348,6 +19735,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!s) return;
     if (_slots->fragmentSamplers[index] == s) return;
     _slots->fragmentSamplers[index] = s;
+#if defined(NM_V2_UKE_WALLPAPER_TRACE)
+    if (nm_v2_uke_trace_wallpaper()) {
+        static std::atomic<unsigned> sampSamples{0};
+        if (sampSamples.fetch_add(1, std::memory_order_relaxed) < 24u) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal wallpaper bind sampler: idx=%lu min=%u mag=%u mip=%u",
+                         (unsigned long)index, s->_params.min_filter, s->_params.mag_filter,
+                         s->_params.mip_filter);
+        }
+    }
+#endif
     _fsSampMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, s);
     _fsBindlessDirty = YES;
