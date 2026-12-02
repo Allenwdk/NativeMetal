@@ -4582,6 +4582,20 @@ private:
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
                     return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
                 }
+                if (opts_.bindless && tp.kind == PtrKind::Texture && !tp.is_null_tex &&
+                    tp.metal_index < 128u && tp.desc_slot == 32u + tp.metal_index) {
+                    meta_.uses_texture_presence = true;
+                    const uint32_t word_offset = (tp.metal_index / 32u) * sizeof(uint32_t);
+                    const uint32_t bit = 1u << (tp.metal_index % 32u);
+                    struct _nir_load_ubo_indices idx{};
+                    idx.align_mul = 4;
+                    idx.range_base = word_offset;
+                    idx.range = sizeof(uint32_t);
+                    nir_def *word = _nir_build_load_ubo(&b_, 1, 32,
+                        make_bindless_handle(stage_desc_set(), NM_AIR_TEXTURE_PRESENCE_UBO_SLOT),
+                        nir_imm_int(&b_, word_offset), idx);
+                    return nir_ieq_imm(&b_, nir_iand_imm(&b_, word, bit), 0);
+                }
                 return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
             };
             if (!args.empty() && args[0].is_ptr) {
