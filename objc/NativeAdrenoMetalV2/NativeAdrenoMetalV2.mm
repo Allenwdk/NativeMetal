@@ -390,9 +390,6 @@ static bool nm_v2_pack_texture_presence(uint8_t *table, uint64_t gpuVA, uint64_t
 }
 #if NM_V2_HAS_AIR_CACHE
 #if TARGET_OS_IOS
-static bool nm_v2_is_backboard(void);
-static bool nm_v2_boot_arg(const char *argument);
-static constexpr const char *kNMV2SystemAirWriter = "/private/var/mobile/Library/Caches/org.unixnu.metal";
 static constexpr const char *kNMV2SystemAirMount = "/System/Library/Extensions/NativeAdrenoMetal.cache";
 static constexpr uid_t kNMV2SystemAirOwner = 501;
 #else
@@ -401,11 +398,13 @@ static constexpr const char *kNMV2SystemAirMount = "/Library/GPUBundles/NativeAd
 static constexpr uid_t kNMV2SystemAirOwner = 88;
 #endif
 
+#if !TARGET_OS_IOS
 static bool nm_v2_air_cache_directory(const char *path) {
     struct stat st{};
     return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
            (st.st_uid == 0 || st.st_uid == kNMV2SystemAirOwner) && !(st.st_mode & 0022);
 }
+#endif
 
 static const char *nm_v2_air_cache_dir(void) {
     static char sCacheDir[1024] = {0};
@@ -448,15 +447,11 @@ static const char *nm_v2_air_cache_dir(void) {
             return;
         }
 
-        // The board creates the writer root and mounts it read-only for clients.
+        // WindowServer owns the writable macOS root. iPadOS graphics
+        // processes use their own cache directory under their stock sandbox.
+#if !TARGET_OS_IOS
         const uid_t euid = geteuid();
-#if TARGET_OS_IOS
-        const bool publisher = euid == kNMV2SystemAirOwner && nm_v2_is_backboard() &&
-                               !nm_v2_boot_arg("gpu-prime-system=0");
-#else
-        constexpr bool publisher = true;
-#endif
-        if (publisher && (euid == kNMV2SystemAirOwner || euid == 0) &&
+        if ((euid == kNMV2SystemAirOwner || euid == 0) &&
             nm_v2_air_cache_directory(kNMV2SystemAirWriter)) {
             const std::string dir = std::string(kNMV2SystemAirWriter) + "/air-v3";
             if (mkdir(dir.c_str(), 0755) == 0) (void)chmod(dir.c_str(), 0755);
@@ -466,14 +461,13 @@ static const char *nm_v2_air_cache_dir(void) {
                 return;
             }
         }
+#endif
 
-        // Sandboxed clients (WebKit.GPU, iconservicesagent) may deny NSTemporaryDirectory() or
-        // /var/tmp while allowing their Darwin user cache dir or NSCachesDirectory container.
-        // Try candidates in priority order and pick the first writable, traversable directory.
         NSMutableArray<NSString *> *candidates = [NSMutableArray arrayWithCapacity:4];
-        NSString *tmp = NSTemporaryDirectory();
-        if (tmp && tmp.length > 0) {
-            [candidates addObject:[tmp stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
+        NSString *userCaches =
+            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        if (userCaches.length > 0) {
+            [candidates addObject:[userCaches stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
         }
         char darwinCacheBuf[1024] = {0};
         const size_t dcLen = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCacheBuf, sizeof(darwinCacheBuf));
@@ -484,10 +478,9 @@ static const char *nm_v2_air_cache_dir(void) {
                 [candidates addObject:[dc stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
             }
         }
-        NSString *userCaches =
-            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-        if (userCaches && userCaches.length > 0) {
-            [candidates addObject:[userCaches stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
+        NSString *tmp = NSTemporaryDirectory();
+        if (tmp.length > 0) {
+            [candidates addObject:[tmp stringByAppendingPathComponent:@"NativeAdrenoMetalV2-air-cache"]];
         }
         [candidates addObject:[NSString stringWithFormat:@"/var/tmp/NativeAdrenoMetalV2-air-cache-%u",
                                                          (unsigned)getuid()]];
@@ -537,6 +530,66 @@ static const char *nm_v2_system_air_cache_mount(void) {
     }
     return nullptr;
 }
+
+static std::atomic<uint32_t> nm_v2_air_cache_published{0};
+static std::atomic<uint32_t> nm_v2_air_cache_write_failures{0};
+
+static void nm_v2_queue_air_cache_write(const char *directory, const NmAirCacheKey &key,
+                                        const NmAirCompiledShader &shader) {
+    static dispatch_queue_t queue = dispatch_queue_create("org.unixnu.NativeMetal.air-cache",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    static std::atomic<size_t> pendingBytes{0};
+    constexpr size_t limit = 8u * 1024u * 1024u;
+    if (!queue || pendingBytes.load(std::memory_order_relaxed) >= limit) return;
+
+    NmAirCacheEntry *entry = nullptr;
+    if (nm_air_cache_encode(&key, &shader, &entry) != NM_AIR_CACHE_ENCODED) return;
+    const size_t bytes = nm_air_cache_entry_size(entry);
+    size_t pending = pendingBytes.load(std::memory_order_relaxed);
+    do {
+        if (bytes > limit || pending > limit - bytes) {
+            nm_air_cache_entry_free(entry);
+            return;
+        }
+    } while (!pendingBytes.compare_exchange_weak(pending, pending + bytes, std::memory_order_relaxed));
+    // The selected cache directory has process lifetime.
+    dispatch_async(queue, ^{
+        const auto status = nm_air_cache_publish(directory, entry);
+        nm_air_cache_entry_free(entry);
+        pendingBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        if (status == NM_AIR_CACHE_STORED) {
+            nm_v2_air_cache_published.fetch_add(1, std::memory_order_relaxed);
+        } else if (nm_v2_air_cache_write_failures.fetch_add(1, std::memory_order_relaxed) == 0) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal AIR cache publish failed status=%d", int(status));
+        }
+    });
+}
+
+#if TARGET_OS_IOS
+static void nm_v2_observe_air_cache(const char *directory, unsigned source, uint64_t compileTicks) {
+    static const bool observed = [] {
+        const char *name = getprogname();
+        return name && (!strcmp(name, "backboardd") || !strcmp(name, "SpringBoard") ||
+                        !strcmp(name, "MercuryPosterExtension"));
+    }();
+    if (!observed) return;
+    static std::atomic<uint32_t> requests{0};
+    static std::atomic<uint32_t> counts[4]{};
+    static std::atomic<uint64_t> compilerTicks{0};
+    counts[source].fetch_add(1, std::memory_order_relaxed);
+    compilerTicks.fetch_add(compileTicks, std::memory_order_relaxed);
+    const uint32_t count = requests.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count < 8 || count > 1024 || (count & (count - 1))) return;
+    mach_timebase_info_data_t base{};
+    mach_timebase_info(&base);
+    const double ms = double(compilerTicks.load(std::memory_order_relaxed)) * base.numer / base.denom / 1e6;
+    os_log(OS_LOG_DEFAULT, "NativeMetal AIR cache requests=%u cold=%u local=%u shared=%u seed=%u compile_ms=%.2f stored=%u write_errors=%u directory=%{public}s",
+           count, counts[0].load(std::memory_order_relaxed), counts[1].load(std::memory_order_relaxed),
+           counts[2].load(std::memory_order_relaxed), counts[3].load(std::memory_order_relaxed), ms,
+           nm_v2_air_cache_published.load(std::memory_order_relaxed),
+           nm_v2_air_cache_write_failures.load(std::memory_order_relaxed), directory ? directory : "(unavailable)");
+}
+#endif
 #endif
 
 static inline uint32_t nm_v2_f32_bits(double v) {
@@ -11568,11 +11621,19 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
         if (seedEnv && seedEnv[0] != '\0') {
             dir = [NSString stringWithUTF8String:seedEnv];
         } else {
+#if TARGET_OS_IOS
+            Dl_info info{};
+            if (dladdr((const void *)&nm_v2_bundle_air_seed_cache_dir, &info) && info.dli_fname) {
+                NSString *executable = [NSString stringWithUTF8String:info.dli_fname];
+                dir = [[executable stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"air-cache"];
+            }
+#else
             NSBundle *bundle = [NSBundle bundleForClass:[NMV2Function class]];
             NSString *resPath = bundle ? bundle.resourcePath : nil;
             if (resPath && resPath.length > 0) {
                 dir = [resPath stringByAppendingPathComponent:@"air-cache"];
             }
+#endif
         }
         if (!dir || dir.length == 0) return;
         const char *utf8 = dir.fileSystemRepresentation;
@@ -11939,7 +12000,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
         NmAirCacheKey cacheKey{};
         bool haveKey = false;
-        bool cacheHit = false;
+        unsigned cacheSource = 0;
+        uint64_t compileTicks = 0;
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
         if (!captureDebug && (cacheDir || sysCacheMount || seedDir)) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
@@ -11949,29 +12011,30 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (haveKey && cacheDir) {
             if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
-                cacheHit = true;
+                cacheSource = 1;
             }
         }
-        if (!cacheHit && haveKey && sysCacheMount) {
+        if (!cacheSource && haveKey && sysCacheMount) {
             if (nm_air_cache_load_system(sysCacheMount, kNMV2SystemAirOwner, cacheChipId,
                                          &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
-                cacheHit = true;
+                cacheSource = 2;
             }
         }
-        if (!cacheHit && haveKey && seedDir && (!cacheDir || strcmp(seedDir, cacheDir) != 0)) {
+        if (!cacheSource && haveKey && seedDir && (!cacheDir || strcmp(seedDir, cacheDir) != 0)) {
             if (nm_air_cache_load(seedDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
-                cacheHit = true;
+                cacheSource = 3;
             }
         }
-        if (!cacheHit) {
+        if (!cacheSource) {
+            const uint64_t before = mach_absolute_time();
             NMV2_AIR_COMPILER_LOCK(st) {
                 ast = nm_air_compile(st->_airCompiler, &req, &compiled);
             }
+            compileTicks = mach_absolute_time() - before;
             if (ast == NM_AIR_OK && haveKey && cacheDir) {
-                // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
-                (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                nm_v2_queue_air_cache_write(cacheDir, cacheKey, compiled);
             }
             // nm03 P0-3: Return transient Mesa NIR/IR3 compiler arenas asynchronously on a background
             // maintenance queue (rate-limited every 64 cold compiles) so hot render threads NEVER stall.
@@ -11986,6 +12049,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 });
             }
         }
+#if TARGET_OS_IOS
+        nm_v2_observe_air_cache(cacheDir, cacheSource, compileTicks);
+#else
+        (void)compileTicks;
+#endif
 #else
         NMV2_AIR_COMPILER_LOCK(st) {
             ast = nm_air_compile(st->_airCompiler, &req, &compiled);
