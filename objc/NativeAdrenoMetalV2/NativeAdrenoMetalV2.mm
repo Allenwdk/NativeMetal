@@ -114,6 +114,16 @@ struct NMV2UnfairGuard {
 #define NM_V2_HAS_AIR_CACHE 0
 #endif
 
+#if NM_V2_HAS_AIR_COMPILER
+static_assert(NM_AIR_TEXTURE_PRESENCE_UBO_SLOT == NM_A740_SLOT_TEXTURE_PRESENCE);
+#endif
+
+static bool nm_v2_pack_texture_presence(uint8_t *table, uint64_t gpuVA, uint64_t low, uint64_t high) {
+    constexpr size_t slotOffset = NM_A740_SLOT_TEXTURE_PRESENCE * NM_A740_BINDLESS_DESC_BYTES;
+    return nm_a740_pack_texture_presence(gpuVA + slotOffset, low, high,
+        reinterpret_cast<uint32_t *>(table + slotOffset)) == NM_EMIT_OK;
+}
+
 #if NM_V2_HAS_AIR_CACHE
 #if TARGET_OS_IOS
 static bool nm_v2_is_backboard(void);
@@ -6211,6 +6221,7 @@ struct NMV2FlatStitchNode {
     BOOL _usesArgbufSlots;
     BOOL _usesDescSet1;
     BOOL _hasBindingReflection;
+    BOOL _usesTexturePresence;
     uint8_t _bitCodeHash[32];
     uint8_t _fcHash[32];
 #if NM_V2_HAS_AIR_COMPILER
@@ -6290,6 +6301,7 @@ struct NMV2FlatStitchNode {
     uint32_t _subgroupSize;
     BOOL _usesArgbufSlots;
     BOOL _hasBindingReflection;
+    BOOL _usesTexturePresence;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
     uint32_t _inlineSamplerCount;
     NSString *_label;
@@ -6361,6 +6373,8 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     BOOL _hasBindingReflection;
     BOOL _vsHasBindingReflection;
     BOOL _fsHasBindingReflection;
+    BOOL _vsUsesTexturePresence;
+    BOOL _fsUsesTexturePresence;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
     uint32_t _inlineSamplerCount;
     NMV2InlineSamplerSlot _vsInlineSamplers[kNMV2MaxInlineSamplers];
@@ -10782,6 +10796,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_subgroupSize = r.subgroup_size;
         fn->_usesArgbufSlots = NO;
         fn->_usesDescSet1 = ((req.flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0u);
+        fn->_usesTexturePresence = (r.flags & NM_AIR_REFL_TEXTURE_PRESENCE) != 0;
         fn->_hasBindingReflection = YES;
         for (uint32_t i = 0; i < r.binding_count && r.bindings != nullptr; ++i) {
             const NmAirBinding &b = r.bindings[i];
@@ -17516,36 +17531,43 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return NO;
     }
     const NmV2ResourceInfo pvtRes = _pipeline->_pvtmemBO ? _pipeline->_pvtmemBO->_res : NmV2ResourceInfo{};
-    const int32_t rc = nm_v2_batch_bind_compute_pipeline_ex2(
-        _cmdBuf->_batch,
-        _pipeline->_shaderRes.token_id,
-        _pipeline->_shaderRes.token_generation,
-        _pipeline->_shaderRes.token_kind,
-        _pipeline->_shaderRes.token_flags,
-        0,
-        _pipeline->_constlenVec4s,
-        _pipeline->_fullRegs,
-        _pipeline->_halfRegs,
-        _pipeline->_branchstack,
-        _pipeline->_instrlenBlocks,
-        (uint32_t)totalShared,
-        _pipeline->_threadsizeMode,
-        _pipeline->_reflectFlags,
-        _pipeline->_localIdRegid,
-        _pipeline->_wgidConstid,
-        // #237.5 (Mesa tu_shader.cc:2227-2230): SP_CS_WIE_CNTL_0.{WGSIZE,WGOFFSET}CONSTID target
-        // hardware GPRs (must stay 0xFC = r63.x), NEVER c[] driver-param offsets (which clobber r0.x!).
-        // _pipeline->_wgoffsetConstid is used strictly for ir3_driver_params_cs (c[dpVec4]) & SS6_INDIRECT.
-        0xFCu,
-        0xFCu,
-        pvtRes.token_id, pvtRes.token_generation, pvtRes.token_kind, pvtRes.token_flags,
-        _pipeline->_pvtmemSizePerItem,
-        _pipeline->_pvtmemTotalSize,
-        _pipeline->_pvtmemTotalSize,
-        _pipeline->_pvtmemPerWave ? 1u : 0u);
+    const NmV2ComputePipelineBinding binding{
+        .shader_id = _pipeline->_shaderRes.token_id,
+        .shader_offset = 0,
+        .pvt_id = pvtRes.token_id,
+        .shader_gen = _pipeline->_shaderRes.token_generation,
+        .shader_kind = _pipeline->_shaderRes.token_kind,
+        .shader_flags = _pipeline->_shaderRes.token_flags,
+        .pvt_gen = pvtRes.token_generation,
+        .pvt_kind = pvtRes.token_kind,
+        .pvt_flags = pvtRes.token_flags,
+        .constlen_vec4s = _pipeline->_constlenVec4s,
+        .full_regs = _pipeline->_fullRegs,
+        .half_regs = _pipeline->_halfRegs,
+        .branchstack = _pipeline->_branchstack,
+        .instrlen = _pipeline->_instrlenBlocks,
+        .shared_size_bytes = static_cast<uint32_t>(totalShared),
+        .threadsize_mode = _pipeline->_threadsizeMode,
+        .reflect_flags = _pipeline->_reflectFlags,
+        .local_id_regid = _pipeline->_localIdRegid,
+        .wgid_constid = _pipeline->_wgidConstid,
+        // These fields address hardware GPRs. 0xFC is the unused GPR.
+        .wgsize_constid = 0xFCu,
+        .wgoffset_constid = 0xFCu,
+        .pvtmem_size_per_item = _pipeline->_pvtmemSizePerItem,
+        .pvtmem_total_size = _pipeline->_pvtmemTotalSize,
+        .pvtmem_stack_offset = _pipeline->_pvtmemTotalSize,
+        .pvtmem_per_wave = _pipeline->_pvtmemPerWave ? 1u : 0u,
+    };
+    static_assert(sizeof(binding) == 104 && offsetof(NmV2ComputePipelineBinding, branchstack) == 52);
+    const int32_t rc = nm_v2_batch_bind_compute_pipeline_desc(_cmdBuf->_batch, &binding);
     if (rc != NM_V2_OK) {
+        NMV2Function *function = _pipeline->_function;
+        nm_v2_diag_logf("compute pipeline refused fn=%s rc=%d branchstack=%u reflected=%u",
+                         function ? (function->_name.UTF8String ?: "") : "", rc, binding.branchstack,
+                         function ? function->_branchstack : 0u);
         NMV2_LOCK(_cmdBuf) {
-            _cmdBuf->_error = nm_make_error(rc, @"nm_v2_batch_bind_compute_pipeline_ex2 failed");
+            _cmdBuf->_error = nm_make_error(rc, @"compute pipeline binding failed");
         }
         return NO;
     }
@@ -18163,9 +18185,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         }
     }
+    uint64_t texturePresence[2] = {};
     for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
         NMV2Texture *tex = _boundTextures[t];
         if (tex) {
+            if (_pipeline->_usesTexturePresence) texturePresence[t / 64] |= 1ULL << (t % 64);
             if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
                 nm_v2_oslog_err("cs.packTexDesc FAIL slot=%u fmt=%u mtlFmt=%lu type=%lu %lux%lu stride=%lu va=0x%llx lay=%u",
                                 t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.pixelFormat,
@@ -18203,6 +18227,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             pushRef(tex->_res, tw);
             if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
         }
+    }
+    if (_pipeline->_usesTexturePresence &&
+        !nm_v2_pack_texture_presence(poolBase, descPool->_res.gpu_va + descPoolOff,
+                                     texturePresence[0], texturePresence[1])) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute texture presence descriptor failed");
+        }
+        return;
     }
     for (uint32_t s = 0; s < kNMV2MaxSamplerSlots; ++s) {
         NMV2SamplerState *samp = _boundSamplers[s];
@@ -18741,6 +18773,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastVsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
         _lastVsBindlessPso->_vsUsesArgbufSlots != pso->_vsUsesArgbufSlots ||
         _lastVsBindlessPso->_vsHasBindingReflection != pso->_vsHasBindingReflection ||
+        _lastVsBindlessPso->_vsUsesTexturePresence != pso->_vsUsesTexturePresence ||
         _lastVsBindlessPso->_vsUboSlotMask != pso->_vsUboSlotMask ||
         _lastVsBindlessPso->_vsRwBufSlotMask != pso->_vsRwBufSlotMask ||
         _lastVsBindlessPso->_vsRwTexSlotMaskLo != pso->_vsRwTexSlotMaskLo ||
@@ -18755,6 +18788,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _lastFsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
         _lastFsBindlessPso->_fsUsesArgbufSlots != pso->_fsUsesArgbufSlots ||
         _lastFsBindlessPso->_fsHasBindingReflection != pso->_fsHasBindingReflection ||
+        _lastFsBindlessPso->_fsUsesTexturePresence != pso->_fsUsesTexturePresence ||
         _lastFsBindlessPso->_fsUboSlotMask != pso->_fsUboSlotMask ||
         _lastFsBindlessPso->_fsRwBufSlotMask != pso->_fsRwBufSlotMask ||
         _lastFsBindlessPso->_fsRwTexSlotMaskLo != pso->_fsRwTexSlotMaskLo ||
@@ -19425,6 +19459,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         auto prepareStageBindless = [&](uint32_t bindlessSlot,
                                         BOOL usesArgbuf,
                                         BOOL hasRefl,
+                                        BOOL usesTexturePresence,
                                         uint32_t uboMask,
                                         uint32_t rwBufMask,
                                         uint64_t rwTexLo,
@@ -19488,6 +19523,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 return NO;
             }
             uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+            if (usesTexturePresence &&
+                !nm_v2_pack_texture_presence(poolBase, descPool->_res.gpu_va + descPoolOff,
+                                             activeTexMaskLo, activeTexMaskHi)) {
+                [self _recordError:NM_V2_ERR_INVALID_ARG message:@"graphics texture presence descriptor failed"];
+                return NO;
+            }
             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
                 return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
             };
@@ -19737,6 +19778,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (_pipeline->_fsUsesDescSet1) {
             if (needVsBindless) {
                 if (!prepareStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
+                                          _pipeline->_vsUsesTexturePresence,
                                           _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
                                           _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
                                           _vsBufMask, _vsTexMaskLo, _vsTexMaskHi, _vsSampMask,
@@ -19753,6 +19795,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
             if (needFsBindless) {
                 if (!prepareStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
+                                          _pipeline->_fsUsesTexturePresence,
                                           _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
                                           _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
                                           _fsBufMask, _fsTexMaskLo, _fsTexMaskHi, _fsSampMask,
@@ -19769,6 +19812,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
         } else {
             if (!prepareStageBindless(0u, _pipeline->_usesArgbufSlots, _pipeline->_hasBindingReflection,
+                                      _pipeline->_vsUsesTexturePresence || _pipeline->_fsUsesTexturePresence,
                                       _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
                                       _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
                                       (_fsBufMask | _vsBufMask), (_fsTexMaskLo | _vsTexMaskLo),
@@ -24374,6 +24418,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_subgroupSize = fn->_subgroupSize;
     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
     pso->_hasBindingReflection = fn->_hasBindingReflection;
+    pso->_usesTexturePresence = fn->_usesTexturePresence;
     pso->_inlineSamplerCount =
         (fn->_inlineSamplerCount <= kNMV2MaxInlineSamplers) ? fn->_inlineSamplerCount : kNMV2MaxInlineSamplers;
     for (uint32_t i = 0; i < pso->_inlineSamplerCount; ++i) {
@@ -25208,6 +25253,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
     pso->_vsHasBindingReflection = vsFn->_hasBindingReflection;
     pso->_fsHasBindingReflection = fsFn->_hasBindingReflection;
+    pso->_vsUsesTexturePresence = vsFn->_usesTexturePresence;
+    pso->_fsUsesTexturePresence = fsFn->_usesTexturePresence;
     pso->_inlineSamplerCount = 0;
     pso->_vsInlineSamplerCount = 0;
     pso->_fsInlineSamplerCount = 0;

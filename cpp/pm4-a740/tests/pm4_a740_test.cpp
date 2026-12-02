@@ -1328,6 +1328,13 @@ void test_layer15_a740_bindless_descriptors() {
         for (int i = 2; i < 16; ++i) assert(ubo[i] == 0u);
         assert(nm_a740_pack_ubo_descriptor(0x0000000103456004ULL, 64, ubo) ==
                NM_EMIT_ERR_INVALID_ALIGNMENT);
+        assert(nm_a740_pack_texture_presence(0x0000000103456000ULL,
+                                            0x8000000100000800ULL, 0x8000000000000001ULL,
+                                            ubo) == NM_EMIT_OK);
+        assert(ubo[0] == 0x03456030u && ubo[1] == 0x20001u);
+        for (int i = 2; i < 12; ++i) assert(ubo[i] == 0u);
+        assert(ubo[12] == (1u << 11) && ubo[13] == 0x80000001u);
+        assert(ubo[14] == 1u && ubo[15] == 0x80000000u);
     }
 
     // 4. 16B A740 sampler descriptor (64B padded bindless slot)
