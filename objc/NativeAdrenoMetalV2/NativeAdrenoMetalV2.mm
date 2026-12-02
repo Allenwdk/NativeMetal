@@ -28,6 +28,7 @@
 #include <sys/sysctl.h>
 #include "UkeFramePacing.h"
 #endif
+#include "NativeASTCLayout.h"
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <dlfcn.h>
@@ -23835,7 +23836,80 @@ static BOOL nm_v2_resolve_iogpu_instance_method(id cls, SEL, SEL selector) {
     return nm_v2_resolve_ref_instance_method((Class)cls, selector, "IOGPUMetalDevice");
 }
 
+typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
+
+@interface NMV2ASTCTextureLayout : NSObject
++ (instancetype)layoutWithDescriptor:(MTLTextureDescriptor *)descriptor;
+@end
+
+@implementation NMV2ASTCTextureLayout {
+    nm::astc::Layout _layout;
+}
++ (instancetype)layoutWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    if (!descriptor || descriptor.sampleCount != 1) return nil;
+    size_t block;
+    switch (descriptor.pixelFormat) {
+        case MTLPixelFormatASTC_4x4_sRGB:
+        case MTLPixelFormatASTC_4x4_LDR:
+        case MTLPixelFormatASTC_4x4_HDR: block = 4; break;
+        case MTLPixelFormatASTC_8x8_sRGB:
+        case MTLPixelFormatASTC_8x8_LDR:
+        case MTLPixelFormatASTC_8x8_HDR: block = 8; break;
+        default: return nil;
+    }
+    size_t slices = descriptor.arrayLength;
+    size_t depth = 1;
+    switch (descriptor.textureType) {
+        case MTLTextureType2D:
+        case MTLTextureType2DArray: break;
+        case MTLTextureTypeCube:
+        case MTLTextureTypeCubeArray:
+            if (slices > SIZE_MAX / 6) return nil;
+            slices *= 6;
+            break;
+        case MTLTextureType3D: depth = descriptor.depth; break;
+        default: return nil;
+    }
+    NMV2ASTCTextureLayout *layout = [self new];
+    if (![layout _initializeWidth:descriptor.width height:descriptor.height depth:depth
+                            mips:descriptor.mipmapLevelCount slices:slices block:block]) return nil;
+    return layout;
+}
+- (BOOL)_initializeWidth:(size_t)width height:(size_t)height depth:(size_t)depth
+                    mips:(size_t)mips slices:(size_t)slices block:(size_t)block {
+    return _layout.initialize(width, height, depth, mips, slices, block);
+}
+- (NSUInteger)size { return _layout.size(); }
+- (NSUInteger)alignment { return nm::astc::Layout::alignment; }
+- (MTLSize)copyGranularity { return MTLSizeMake(_layout.blockWidth(), _layout.blockWidth(), 1); }
+- (NMV2TextureLayoutWatermark)watermark {
+    NMV2TextureLayoutWatermark result{};
+    memcpy(&result, nm::astc::Layout::watermark.data(), sizeof(result));
+    return result;
+}
+- (void)initializeTextureMemory:(void *)memory { (void)memory; }
+- (void)finalizeTextureMemory:(void *)memory { (void)memory; }
+- (void)copyFromLinearBytes:(const void *)bytes linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)row
+        linearBytesPerImage:(NSUInteger)image toTextureMemory:(void *)texture textureSlice:(NSUInteger)slice
+               textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region {
+    _layout.copyFromLinear(bytes, offset, row, image, texture, slice, level,
+                           {region.origin.x, region.origin.y, region.origin.z,
+                            region.size.width, region.size.height, region.size.depth});
+}
+- (void)copyFromTextureMemory:(const void *)texture textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level
+                textureRegion:(MTLRegion)region toLinearBytes:(void *)bytes linearOffset:(NSUInteger)offset
+            linearBytesPerRow:(NSUInteger)row linearBytesPerImage:(NSUInteger)image {
+    _layout.copyToLinear(texture, slice, level, {region.origin.x, region.origin.y, region.origin.z,
+                         region.size.width, region.size.height, region.size.depth}, bytes, offset, row, image);
+}
+@end
+
 @implementation NMV2DeviceMethods
+
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor isHeapOrBufferBacked:(BOOL)backed {
+    (void)backed;
+    return [NMV2ASTCTextureLayout layoutWithDescriptor:descriptor];
+}
 
 - (BOOL)respondsToSelector:(SEL)selector {
     if (selector == sel_registerName("targetDeviceInfo")) return NO;
