@@ -4106,17 +4106,23 @@ private:
             nir_demote(&b_);
             return true;
         }
-        if (starts_with(name, "air.dfdx.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_ddx(&b_, args[0].ssa);
-            return true;
-        }
-        if (starts_with(name, "air.dfdy.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_ddy(&b_, args[0].ssa);
-            return true;
-        }
-        if (starts_with(name, "air.fwidth.") && !args.empty() && args[0].ssa) {
-            out.ssa = nir_fadd(&b_, nir_fabs(&b_, nir_ddx(&b_, args[0].ssa)),
-                               nir_fabs(&b_, nir_ddy(&b_, args[0].ssa)));
+        const bool derivative_x = starts_with(name, "air.dfdx.") || starts_with(name, "air.fast_dfdx.");
+        const bool derivative_y = starts_with(name, "air.dfdy.") || starts_with(name, "air.fast_dfdy.");
+        if ((derivative_x || derivative_y || starts_with(name, "air.fwidth.")) &&
+            !args.empty() && args[0].ssa) {
+            // Metal fragment derivatives use each invocation's row/column of the quad.
+            // IR3 lowers the unqualified NIR intrinsics to coarse DSX/DSY instead.
+            nir_def *value = args[0].ssa;
+            const bool fine = entry_.stage == AirStage::Fragment;
+            if (derivative_x) {
+                out.ssa = fine ? nir_ddx_fine(&b_, value) : nir_ddx(&b_, value);
+            } else if (derivative_y) {
+                out.ssa = fine ? nir_ddy_fine(&b_, value) : nir_ddy(&b_, value);
+            } else {
+                nir_def *dx = fine ? nir_ddx_fine(&b_, value) : nir_ddx(&b_, value);
+                nir_def *dy = fine ? nir_ddy_fine(&b_, value) : nir_ddy(&b_, value);
+                out.ssa = nir_fadd(&b_, nir_fabs(&b_, dx), nir_fabs(&b_, dy));
+            }
             return true;
         }
 
@@ -8717,8 +8723,9 @@ private:
                        starts_with(name, "air.simd_") ||
                        starts_with(name, "air.simdgroup_") ||
                        starts_with(name, "air.quad_") ||
-                       starts_with(name, "air.dfdx") ||
-                       starts_with(name, "air.dfdy");
+                       starts_with(name, "air.dfdx") || starts_with(name, "air.fast_dfdx") ||
+                       starts_with(name, "air.dfdy") || starts_with(name, "air.fast_dfdy") ||
+                       starts_with(name, "air.fwidth");
             };
             std::unordered_map<const AirFunction *, uint8_t> fn_conv_memo; // 1=visiting, 2=no, 3=yes
             std::unordered_set<const StitchGraphDef *> sg_conv_vis;
