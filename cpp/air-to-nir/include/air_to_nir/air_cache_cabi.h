@@ -18,6 +18,7 @@ typedef enum NmAirCacheStatus {
     NM_AIR_CACHE_HIT          = 0,
     NM_AIR_CACHE_MISS         = 1,
     NM_AIR_CACHE_STORED       = 2,
+    NM_AIR_CACHE_ENCODED      = 3,
     NM_AIR_CACHE_ERR_INVALID  = -1,
     NM_AIR_CACHE_ERR_IO       = -2,
     NM_AIR_CACHE_ERR_CORRUPT  = -3,
@@ -29,6 +30,8 @@ typedef struct NmAirCacheKey {
     uint8_t bytes[NM_AIR_CACHE_KEY_BYTES];
     char    hex[NM_AIR_CACHE_KEY_HEX_LEN];
 } NmAirCacheKey;
+
+typedef struct NmAirCacheEntry NmAirCacheEntry;
 
 /* Compute deterministic 256-bit cache key for a compile request (chip_id, compiler revision,
  * C ABI version, semantic compile flags, local_size_override, function name, target AIR payload
@@ -52,11 +55,26 @@ NmAirCacheStatus nm_air_cache_load_system(const char *mount,
                                           const NmAirCacheKey *key,
                                           NmAirCompiledShader *out_shader);
 
+/* Publish a validated entry from a render server's private cache to a writable
+ * air-v3 directory. Both trees must satisfy the system cache owner/link rules. */
+NmAirCacheStatus nm_air_cache_promote_owned(const char *source, const char *destination,
+                                            uint32_t owner, uint32_t chip_id,
+                                            const NmAirCacheKey *key);
+
 /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
  * via unique temp file + fsync + POSIX atomic rename (never leaves partial/torn cache files). */
 NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
                                     const NmAirCacheKey *key,
                                     const NmAirCompiledShader *shader);
+
+/* Encode independently of the shader's lifetime, then publish atomically.
+ * A successful encode transfers ownership of the entry to the caller. */
+NmAirCacheStatus nm_air_cache_encode(const NmAirCacheKey *key,
+                                     const NmAirCompiledShader *shader,
+                                     NmAirCacheEntry **entry);
+size_t nm_air_cache_entry_size(const NmAirCacheEntry *entry);
+NmAirCacheStatus nm_air_cache_publish(const char *cache_dir, const NmAirCacheEntry *entry);
+void nm_air_cache_entry_free(NmAirCacheEntry *entry);
 
 /* Convenience helper: check cache_dir first (unless NM_AIR_FLAG_CAPTURE_DISASM or
  * NM_AIR_FLAG_CAPTURE_NIR is set), compile via nm_air_compile() on miss, and atomically store
