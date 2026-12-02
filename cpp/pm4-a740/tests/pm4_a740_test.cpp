@@ -6507,15 +6507,17 @@ void test_stage_b_run8_stencil8_d32s8_and_backface_stencil() {
                 } else if (op == CP_EVENT_WRITE7 && saw_direct) {
                     const uint32_t ev = res.words[i + 1u] & 0xFFu;
                     if (ev == static_cast<uint32_t>(CCU_CLEAN_COLOR)) ccu_clean_after_direct += 1u;
-                    if (ev == static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) ccu_inv_after_direct += 1u;
+                    if (ev == static_cast<uint32_t>(CCU_INVALIDATE_COLOR)) {
+                        assert(ccu_clean_after_direct != 0u);
+                        ccu_inv_after_direct += 1u;
+                    }
                 }
             }
             i += 1u + cnt;
         }
-        // After RM6_DIRECT_RENDER: END_PASS emits CCU_CLEAN_COLOR only (no CCU_INVALIDATE_COLOR),
-        // so ccu_clean_after_direct >= 2 && ccu_inv_after_direct >= 1 uniquely proves the mid-pass
-        // NM_CMD_BARRIER itself emitted both CCU_CLEAN_COLOR and CCU_INVALIDATE_COLOR!
-        assert(!saw_gmem_tile && saw_direct && ccu_clean_after_direct >= 2u && ccu_inv_after_direct >= 1u);
+        // The mid-pass barrier cleans before invalidating. With no intervening work the end
+        // of the pass reuses that clean instead of emitting a duplicate event.
+        assert(!saw_gmem_tile && saw_direct && ccu_clean_after_direct == 1u && ccu_inv_after_direct >= 1u);
         nm_pm4_a740_result_free(&res);
     }
 

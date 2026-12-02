@@ -6667,7 +6667,7 @@ static void nm_v2_register_spi_protocols(void);
     uint32_t _cachedA740Descriptor[16];
     uint64_t _cachedA740DescGpuVa;
     // 0 = empty, 1 = being published, 2 = ready.
-    std::atomic<uint8_t> _cachedA740DescState{0};
+    std::atomic<uint8_t> _cachedA740DescState;
     uint32_t _tier2TexSlot;
     pid_t _responsiblePid;
 }
@@ -22286,7 +22286,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [self memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:after beforeStages:before];
 }
 - (void)textureBarrier {
-    [self _push:^(NMV2RenderCommandEncoder *e) { [e textureBarrier]; }];
+    [self memoryBarrierWithScope:kNMV2RenderTargetsBarrier
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
 }
 - (void)endEncoding {
     _ended = YES;
