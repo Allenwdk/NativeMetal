@@ -644,6 +644,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
 
     const NmAirReflection &r = shader->reflection;
     if (r.binary_bytes != shader->ir3_byte_count ||
+        r.branchstack > NM_AIR_MAX_BRANCHSTACK || (r.branchstack & 1u) ||
         r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
         r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
         r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
@@ -827,22 +828,53 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     return NM_AIR_CACHE_STORED;
 }
 
-NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
-                                   uint32_t chip_id,
-                                   const NmAirCacheKey *key,
-                                   NmAirCompiledShader *out_shader) {
+static bool system_cache_owner(const struct stat &st, uint32_t owner) {
+    return (st.st_uid == 0 || st.st_uid == owner) && !(st.st_mode & 0022);
+}
+
+static int open_system_cache_entry(const char *mount, const NmAirCacheKey &key, uint32_t owner) {
+    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int dir = ::open(mount, flags);
+    const char first[] = {key.hex[0], key.hex[1], 0};
+    const char second[] = {key.hex[2], key.hex[3], 0};
+    const char *components[] = {"air-v3", first, second};
+    for (const char *component : components) {
+        if (dir < 0) return -1;
+        struct stat st{};
+        const bool trusted = ::fstat(dir, &st) == 0 && system_cache_owner(st, owner);
+        const int child = trusted ? ::openat(dir, component, flags) : -1;
+        const int error = trusted ? errno : EACCES;
+        ::close(dir);
+        errno = error;
+        dir = child;
+    }
+    if (dir < 0) return -1;
+    struct stat st{};
+    const bool trusted = ::fstat(dir, &st) == 0 && system_cache_owner(st, owner);
+    const std::string name = std::string(key.hex, 64) + ".nmir3";
+    const int fd = trusted ? ::openat(dir, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) : -1;
+    const int error = trusted ? errno : EACCES;
+    ::close(dir);
+    errno = error;
+    return fd;
+}
+
+static NmAirCacheStatus load_cache(const char *cache_dir, uint32_t chip_id,
+                                    const NmAirCacheKey *key, NmAirCompiledShader *out_shader,
+                                    const uint32_t *system_owner) {
     if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
 
-    const std::string final_path = cache_entry_path(cache_dir, *key);
-    const int fd = ::open(final_path.c_str(), O_RDONLY);
+    const int fd = system_owner ? open_system_cache_entry(cache_dir, *key, *system_owner) :
+        ::open(cache_entry_path(cache_dir, *key).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
     }
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (system_owner && !system_cache_owner(st, *system_owner))) {
         (void)::close(fd);
         return NM_AIR_CACHE_ERR_IO;
     }
@@ -902,7 +934,8 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
     if (file_rev != expected_rev) return NM_AIR_CACHE_ERR_MISMATCH;
 
     NmAirReflection &r = out_shader->reflection;
-    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id) {
+    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id ||
+        r.branchstack > NM_AIR_MAX_BRANCHSTACK || (r.branchstack & 1u)) {
         nm_air_shader_free(out_shader);
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
@@ -1013,6 +1046,16 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
 
     if (rd.pos != raw.size()) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
     return NM_AIR_CACHE_HIT;
+}
+
+NmAirCacheStatus nm_air_cache_load(const char *cache_dir, uint32_t chip_id,
+                                   const NmAirCacheKey *key, NmAirCompiledShader *out_shader) {
+    return load_cache(cache_dir, chip_id, key, out_shader, nullptr);
+}
+
+NmAirCacheStatus nm_air_cache_load_system(const char *mount, uint32_t owner, uint32_t chip_id,
+                                          const NmAirCacheKey *key, NmAirCompiledShader *out_shader) {
+    return load_cache(mount, chip_id, key, out_shader, &owner);
 }
 
 NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,

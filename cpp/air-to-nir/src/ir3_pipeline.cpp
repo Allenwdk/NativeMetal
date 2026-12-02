@@ -513,6 +513,13 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    const uint32_t branchstack = ir3_shader_branchstack_hw(v);
+    if (branchstack > NM_AIR_MAX_BRANCHSTACK || (branchstack & 1u)) {
+        ir3_shader_destroy(shader);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = "IR3 branchstack outside Gen7 range: " + std::to_string(branchstack);
+        return res;
+    }
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -532,7 +539,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.max_half_reg = v->info.max_half_reg;
     refl.full_reg_footprint = (v->info.max_reg >= 0) ? static_cast<uint32_t>(v->info.max_reg + 1) : 0u;
     refl.half_reg_footprint = (v->info.max_half_reg >= 0) ? static_cast<uint32_t>(v->info.max_half_reg + 1) : 0u;
-    refl.branchstack = ir3_shader_branchstack_hw(v);
+    refl.branchstack = branchstack;
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = v->info.subgroup_size;
