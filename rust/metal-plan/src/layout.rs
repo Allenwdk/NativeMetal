@@ -1123,51 +1123,90 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
 }
 
 pub const fn is_bc_format(pixel_format: u16) -> bool {
-    pixel_format == PixelFormat::Bc1Rgba as u16
-        || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc2Rgba as u16
-        || pixel_format == PixelFormat::Bc2RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc3Rgba as u16
-        || pixel_format == PixelFormat::Bc3RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc4RUnorm as u16
-        || pixel_format == PixelFormat::Bc4RSnorm as u16
-        || pixel_format == PixelFormat::Bc5RgUnorm as u16
-        || pixel_format == PixelFormat::Bc5RgSnorm as u16
-        || pixel_format == PixelFormat::Bc6hRgbFloat as u16
-        || pixel_format == PixelFormat::Bc6hRgbUfloat as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnorm as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnormSrgb as u16
+    matches!(
+        pixel_format,
+        130..=135
+            | 140..=143
+            | 150..=153
+            | 170
+            | 172
+            | 174
+            | 176
+            | 178..=183
+            | 186..=190
+            | 192..=200
+            | 204..=208
+            | 210..=218
+            | 222..=226
+            | 228..=236
+    )
 }
 
 pub const fn block_width(pixel_format: u16) -> u32 {
-    if is_bc_format(pixel_format) { 4 } else { 1 }
+    match pixel_format {
+        130..=135
+        | 140..=143
+        | 150..=153
+        | 170
+        | 172
+        | 174
+        | 176
+        | 178..=183
+        | 186
+        | 204
+        | 222 => 4,
+        187 | 188 | 205 | 206 | 223 | 224 => 5,
+        189 | 190 | 207 | 208 | 225 | 226 => 6,
+        192..=194 | 210..=212 | 228..=230 => 8,
+        195..=198 | 213..=216 | 231..=234 => 10,
+        199 | 200 | 217 | 218 | 235 | 236 => 12,
+        _ => 1,
+    }
 }
 
 pub const fn block_height(pixel_format: u16) -> u32 {
-    if is_bc_format(pixel_format) { 4 } else { 1 }
+    match pixel_format {
+        130..=135
+        | 140..=143
+        | 150..=153
+        | 170
+        | 172
+        | 174
+        | 176
+        | 178..=183
+        | 186
+        | 187
+        | 204
+        | 205
+        | 222
+        | 223 => 4,
+        188 | 189 | 192 | 195 | 206 | 207 | 210 | 213 | 224 | 225 | 228 | 231 => 5,
+        190 | 193 | 196 | 208 | 211 | 214 | 226 | 229 | 232 => 6,
+        194 | 197 | 212 | 215 | 230 | 233 => 8,
+        198 | 199 | 216 | 217 | 234 | 235 => 10,
+        200 | 218 | 236 => 12,
+        _ => 1,
+    }
 }
 
 pub const fn block_size_bytes(pixel_format: u16) -> u32 {
-    if pixel_format == PixelFormat::Bc1Rgba as u16
-        || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc4RUnorm as u16
-        || pixel_format == PixelFormat::Bc4RSnorm as u16
-    {
-        8
-    } else if pixel_format == PixelFormat::Bc2Rgba as u16
-        || pixel_format == PixelFormat::Bc2RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc3Rgba as u16
-        || pixel_format == PixelFormat::Bc3RgbaSrgb as u16
-        || pixel_format == PixelFormat::Bc5RgUnorm as u16
-        || pixel_format == PixelFormat::Bc5RgSnorm as u16
-        || pixel_format == PixelFormat::Bc6hRgbFloat as u16
-        || pixel_format == PixelFormat::Bc6hRgbUfloat as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnorm as u16
-        || pixel_format == PixelFormat::Bc7RgbaUnormSrgb as u16
-    {
-        16
-    } else {
-        bytes_per_pixel(pixel_format)
+    match pixel_format {
+        130 | 131 | 140 | 141 | 170 | 172 | 180..=183 => 8,
+        132..=135
+        | 142
+        | 143
+        | 150..=153
+        | 174
+        | 176
+        | 178
+        | 179
+        | 186..=190
+        | 192..=200
+        | 204..=208
+        | 210..=218
+        | 222..=226
+        | 228..=236 => 16,
+        _ => bytes_per_pixel(pixel_format),
     }
 }
 
@@ -1188,7 +1227,8 @@ pub const fn required_linear_bytes_per_row_msaa(
 ) -> u32 {
     if is_bc_format(pixel_format) {
         let w = if width == 0 { 1 } else { width };
-        let nblocksx = ceil_div_u32(w, 4);
+        let bw = block_width(pixel_format);
+        let nblocksx = ceil_div_u32(w, bw);
         let raw = nblocksx.saturating_mul(block_size_bytes(pixel_format));
         let align = 64u32;
         let rem = raw % align;

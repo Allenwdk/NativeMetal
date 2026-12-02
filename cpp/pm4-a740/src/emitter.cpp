@@ -297,13 +297,23 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
     }
 }
 
-uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
+uint16_t bc_raw_copy_alias_format(uint16_t fmt, uint32_t *out_bw = nullptr, uint32_t *out_bh = nullptr) {
+    uint32_t bw = 4u;
+    uint32_t bh = 4u;
+    uint16_t alias = NM_FMT_NONE;
     switch (fmt) {
         case NM_FMT_BC1_RGBA:
         case NM_FMT_BC1_RGBA_SRGB:
         case NM_FMT_BC4_R_UNORM:
         case NM_FMT_BC4_R_SNORM:
-            return NM_FMT_RG32_UINT; // 8 bytes per 4x4 block
+        case NM_FMT_EAC_R11_UNORM:
+        case NM_FMT_EAC_R11_SNORM:
+        case NM_FMT_ETC2_RGB8:
+        case NM_FMT_ETC2_RGB8_SRGB:
+        case NM_FMT_ETC2_RGB8A1:
+        case NM_FMT_ETC2_RGB8A1_SRGB:
+            alias = NM_FMT_RG32_UINT; // 8 bytes per 4x4 block
+            break;
         case NM_FMT_BC2_RGBA:
         case NM_FMT_BC2_RGBA_SRGB:
         case NM_FMT_BC3_RGBA:
@@ -314,10 +324,62 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
         case NM_FMT_BC6H_RGB_UFLOAT:
         case NM_FMT_BC7_RGBA_UNORM:
         case NM_FMT_BC7_RGBA_UNORM_SRGB:
-            return NM_FMT_RGBA32_UINT; // 16 bytes per 4x4 block
+        case NM_FMT_EAC_RG11_UNORM:
+        case NM_FMT_EAC_RG11_SNORM:
+        case NM_FMT_EAC_RGBA8:
+        case NM_FMT_EAC_RGBA8_SRGB:
+        case NM_FMT_ASTC_4X4_SRGB:
+        case NM_FMT_ASTC_4X4_LDR:
+        case NM_FMT_ASTC_4X4_HDR:
+            alias = NM_FMT_RGBA32_UINT;
+            break;
+        case NM_FMT_ASTC_5X4_SRGB:
+        case NM_FMT_ASTC_5X4_LDR:
+        case NM_FMT_ASTC_5X4_HDR:    bw = 5u;  bh = 4u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_5X5_SRGB:
+        case NM_FMT_ASTC_5X5_LDR:
+        case NM_FMT_ASTC_5X5_HDR:    bw = 5u;  bh = 5u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_6X5_SRGB:
+        case NM_FMT_ASTC_6X5_LDR:
+        case NM_FMT_ASTC_6X5_HDR:    bw = 6u;  bh = 5u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_6X6_SRGB:
+        case NM_FMT_ASTC_6X6_LDR:
+        case NM_FMT_ASTC_6X6_HDR:    bw = 6u;  bh = 6u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_8X5_SRGB:
+        case NM_FMT_ASTC_8X5_LDR:
+        case NM_FMT_ASTC_8X5_HDR:    bw = 8u;  bh = 5u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_8X6_SRGB:
+        case NM_FMT_ASTC_8X6_LDR:
+        case NM_FMT_ASTC_8X6_HDR:    bw = 8u;  bh = 6u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_8X8_SRGB:
+        case NM_FMT_ASTC_8X8_LDR:
+        case NM_FMT_ASTC_8X8_HDR:    bw = 8u;  bh = 8u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_10X5_SRGB:
+        case NM_FMT_ASTC_10X5_LDR:
+        case NM_FMT_ASTC_10X5_HDR:   bw = 10u; bh = 5u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_10X6_SRGB:
+        case NM_FMT_ASTC_10X6_LDR:
+        case NM_FMT_ASTC_10X6_HDR:   bw = 10u; bh = 6u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_10X8_SRGB:
+        case NM_FMT_ASTC_10X8_LDR:
+        case NM_FMT_ASTC_10X8_HDR:   bw = 10u; bh = 8u;  alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_10X10_SRGB:
+        case NM_FMT_ASTC_10X10_LDR:
+        case NM_FMT_ASTC_10X10_HDR:  bw = 10u; bh = 10u; alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_12X10_SRGB:
+        case NM_FMT_ASTC_12X10_LDR:
+        case NM_FMT_ASTC_12X10_HDR:  bw = 12u; bh = 10u; alias = NM_FMT_RGBA32_UINT; break;
+        case NM_FMT_ASTC_12X12_SRGB:
+        case NM_FMT_ASTC_12X12_LDR:
+        case NM_FMT_ASTC_12X12_HDR:  bw = 12u; bh = 12u; alias = NM_FMT_RGBA32_UINT; break;
         default:
-            return NM_FMT_NONE;
+            bw = 1u;
+            bh = 1u;
+            break;
     }
+    if (out_bw) *out_bw = bw;
+    if (out_bh) *out_bh = bh;
+    return alias;
 }
 
 uint32_t pixel_format_bpp(uint16_t fmt) {
@@ -4010,21 +4072,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cp.tex_layout != NM_LAYOUT_UBWC_4) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                const uint16_t bc_alias = bc_raw_copy_alias_format(cp.pixel_format);
+                uint32_t bc_bw = 1u, bc_bh = 1u;
+                const uint16_t bc_alias = bc_raw_copy_alias_format(cp.pixel_format, &bc_bw, &bc_bh);
                 if (bc_alias != NM_FMT_NONE) {
                     if (cp.tex_layout != NM_LAYOUT_LINEAR) {
                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                     }
-                    if ((cp.origin_x & 3u) != 0u || (cp.origin_y & 3u) != 0u) {
+                    if ((cp.origin_x % bc_bw) != 0u || (cp.origin_y % bc_bh) != 0u) {
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
                     }
                     cp.pixel_format = bc_alias;
-                    cp.tex_width = (cp.tex_width + 3u) / 4u;
-                    cp.tex_height = (cp.tex_height + 3u) / 4u;
-                    cp.origin_x /= 4u;
-                    cp.origin_y /= 4u;
-                    cp.copy_width = (cp.copy_width + 3u) / 4u;
-                    cp.copy_height = (cp.copy_height + 3u) / 4u;
+                    cp.tex_width = (cp.tex_width + bc_bw - 1u) / bc_bw;
+                    cp.tex_height = (cp.tex_height + bc_bh - 1u) / bc_bh;
+                    cp.origin_x /= bc_bw;
+                    cp.origin_y /= bc_bh;
+                    cp.copy_width = (cp.copy_width + bc_bw - 1u) / bc_bw;
+                    cp.copy_height = (cp.copy_height + bc_bh - 1u) / bc_bh;
                 }
                 enum a3xx_color_swap fmt_swap{};
                 enum a6xx_2d_ifmt fmt_ifmt{};
@@ -4292,17 +4355,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     (src_stride & 0x3Fu) != 0 || (dst_stride & 0x3Fu) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                const uint16_t src_bc = bc_raw_copy_alias_format(src_fmt);
-                const uint16_t dst_bc = bc_raw_copy_alias_format(dst_fmt);
+                uint32_t src_bw = 1u, src_bh = 1u, dst_bw = 1u, dst_bh = 1u;
+                const uint16_t src_bc = bc_raw_copy_alias_format(src_fmt, &src_bw, &src_bh);
+                const uint16_t dst_bc = bc_raw_copy_alias_format(dst_fmt, &dst_bw, &dst_bh);
                 if (src_bc != NM_FMT_NONE || dst_bc != NM_FMT_NONE) {
                     if (src_bc == NM_FMT_NONE || dst_bc != src_bc ||
+                        src_bw != dst_bw || src_bh != dst_bh ||
                         src_layout != NM_LAYOUT_LINEAR || dst_layout != NM_LAYOUT_LINEAR) {
                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                     }
                     src_fmt = src_bc;
                     dst_fmt = dst_bc;
-                    width = (width + 3u) / 4u;
-                    height = (height + 3u) / 4u;
+                    width = (width + src_bw - 1u) / src_bw;
+                    height = (height + src_bh - 1u) / src_bh;
                 }
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};

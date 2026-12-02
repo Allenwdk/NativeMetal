@@ -7377,6 +7377,58 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
         152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
         153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
+        170 => PixelFormat::EacR11Unorm as u16,         // MTLPixelFormatEAC_R11Unorm
+        172 => PixelFormat::EacR11Snorm as u16,         // MTLPixelFormatEAC_R11Snorm
+        174 => PixelFormat::EacRg11Unorm as u16,        // MTLPixelFormatEAC_RG11Unorm
+        176 => PixelFormat::EacRg11Snorm as u16,        // MTLPixelFormatEAC_RG11Snorm
+        178 => PixelFormat::EacRgba8 as u16,            // MTLPixelFormatEAC_RGBA8
+        179 => PixelFormat::EacRgba8Srgb as u16,        // MTLPixelFormatEAC_RGBA8_sRGB
+        180 => PixelFormat::Etc2Rgb8 as u16,            // MTLPixelFormatETC2_RGB8
+        181 => PixelFormat::Etc2Rgb8Srgb as u16,        // MTLPixelFormatETC2_RGB8_sRGB
+        182 => PixelFormat::Etc2Rgb8A1 as u16,          // MTLPixelFormatETC2_RGB8A1
+        183 => PixelFormat::Etc2Rgb8A1Srgb as u16,      // MTLPixelFormatETC2_RGB8A1_sRGB
+        186 => PixelFormat::Astc4x4Srgb as u16,         // MTLPixelFormatASTC_4x4_sRGB
+        187 => PixelFormat::Astc5x4Srgb as u16,         // MTLPixelFormatASTC_5x4_sRGB
+        188 => PixelFormat::Astc5x5Srgb as u16,         // MTLPixelFormatASTC_5x5_sRGB
+        189 => PixelFormat::Astc6x5Srgb as u16,         // MTLPixelFormatASTC_6x5_sRGB
+        190 => PixelFormat::Astc6x6Srgb as u16,         // MTLPixelFormatASTC_6x6_sRGB
+        192 => PixelFormat::Astc8x5Srgb as u16,         // MTLPixelFormatASTC_8x5_sRGB
+        193 => PixelFormat::Astc8x6Srgb as u16,         // MTLPixelFormatASTC_8x6_sRGB
+        194 => PixelFormat::Astc8x8Srgb as u16,         // MTLPixelFormatASTC_8x8_sRGB
+        195 => PixelFormat::Astc10x5Srgb as u16,        // MTLPixelFormatASTC_10x5_sRGB
+        196 => PixelFormat::Astc10x6Srgb as u16,        // MTLPixelFormatASTC_10x6_sRGB
+        197 => PixelFormat::Astc10x8Srgb as u16,        // MTLPixelFormatASTC_10x8_sRGB
+        198 => PixelFormat::Astc10x10Srgb as u16,       // MTLPixelFormatASTC_10x10_sRGB
+        199 => PixelFormat::Astc12x10Srgb as u16,       // MTLPixelFormatASTC_12x10_sRGB
+        200 => PixelFormat::Astc12x12Srgb as u16,       // MTLPixelFormatASTC_12x12_sRGB
+        204 => PixelFormat::Astc4x4Ldr as u16,          // MTLPixelFormatASTC_4x4_LDR
+        205 => PixelFormat::Astc5x4Ldr as u16,          // MTLPixelFormatASTC_5x4_LDR
+        206 => PixelFormat::Astc5x5Ldr as u16,          // MTLPixelFormatASTC_5x5_LDR
+        207 => PixelFormat::Astc6x5Ldr as u16,          // MTLPixelFormatASTC_6x5_LDR
+        208 => PixelFormat::Astc6x6Ldr as u16,          // MTLPixelFormatASTC_6x6_LDR
+        210 => PixelFormat::Astc8x5Ldr as u16,          // MTLPixelFormatASTC_8x5_LDR
+        211 => PixelFormat::Astc8x6Ldr as u16,          // MTLPixelFormatASTC_8x6_LDR
+        212 => PixelFormat::Astc8x8Ldr as u16,          // MTLPixelFormatASTC_8x8_LDR
+        213 => PixelFormat::Astc10x5Ldr as u16,         // MTLPixelFormatASTC_10x5_LDR
+        214 => PixelFormat::Astc10x6Ldr as u16,         // MTLPixelFormatASTC_10x6_LDR
+        215 => PixelFormat::Astc10x8Ldr as u16,         // MTLPixelFormatASTC_10x8_LDR
+        216 => PixelFormat::Astc10x10Ldr as u16,        // MTLPixelFormatASTC_10x10_LDR
+        217 => PixelFormat::Astc12x10Ldr as u16,        // MTLPixelFormatASTC_12x10_LDR
+        218 => PixelFormat::Astc12x12Ldr as u16,        // MTLPixelFormatASTC_12x12_LDR
+        222 => PixelFormat::Astc4x4Hdr as u16,          // MTLPixelFormatASTC_4x4_HDR
+        223 => PixelFormat::Astc5x4Hdr as u16,          // MTLPixelFormatASTC_5x4_HDR
+        224 => PixelFormat::Astc5x5Hdr as u16,          // MTLPixelFormatASTC_5x5_HDR
+        225 => PixelFormat::Astc6x5Hdr as u16,          // MTLPixelFormatASTC_6x5_HDR
+        226 => PixelFormat::Astc6x6Hdr as u16,          // MTLPixelFormatASTC_6x6_HDR
+        228 => PixelFormat::Astc8x5Hdr as u16,          // MTLPixelFormatASTC_8x5_HDR
+        229 => PixelFormat::Astc8x6Hdr as u16,          // MTLPixelFormatASTC_8x6_HDR
+        230 => PixelFormat::Astc8x8Hdr as u16,          // MTLPixelFormatASTC_8x8_HDR
+        231 => PixelFormat::Astc10x5Hdr as u16,         // MTLPixelFormatASTC_10x5_HDR
+        232 => PixelFormat::Astc10x6Hdr as u16,         // MTLPixelFormatASTC_10x6_HDR
+        233 => PixelFormat::Astc10x8Hdr as u16,         // MTLPixelFormatASTC_10x8_HDR
+        234 => PixelFormat::Astc10x10Hdr as u16,        // MTLPixelFormatASTC_10x10_HDR
+        235 => PixelFormat::Astc12x10Hdr as u16,        // MTLPixelFormatASTC_12x10_HDR
+        236 => PixelFormat::Astc12x12Hdr as u16,        // MTLPixelFormatASTC_12x12_HDR
         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
@@ -12387,6 +12439,57 @@ mod tests {
             assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
         }
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn mobile_etc2_and_astc_formats_map_with_exact_block_geometry() {
+        // ETC2/EAC 4x4 formats: 8B vs 16B blocks
+        assert_eq!(nm_v2_map_mtl_pixel_format(170), PixelFormat::EacR11Unorm as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(178), PixelFormat::EacRgba8 as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(180), PixelFormat::Etc2Rgb8 as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(183), PixelFormat::Etc2Rgb8A1Srgb as u16);
+        assert_eq!(nm_v2_is_bc_format(PixelFormat::Etc2Rgb8 as u16), 1);
+        assert_eq!(nm_v2_block_width(PixelFormat::Etc2Rgb8 as u16), 4);
+        assert_eq!(nm_v2_block_height(PixelFormat::Etc2Rgb8 as u16), 4);
+        assert_eq!(nm_v2_block_size_bytes(PixelFormat::Etc2Rgb8 as u16), 8);
+        assert_eq!(nm_v2_block_size_bytes(PixelFormat::EacRgba8 as u16), 16);
+
+        // ASTC non-4x4 footprints (sRGB / LDR / HDR)
+        let astc_cases = [
+            (186u64, PixelFormat::Astc4x4Srgb as u16, 4u32, 4u32),
+            (187, PixelFormat::Astc5x4Srgb as u16, 5, 4),
+            (208, PixelFormat::Astc6x6Ldr as u16, 6, 6),
+            (212, PixelFormat::Astc8x8Ldr as u16, 8, 8),
+            (215, PixelFormat::Astc10x8Ldr as u16, 10, 8),
+            (236, PixelFormat::Astc12x12Hdr as u16, 12, 12),
+        ];
+        for (mtl, fmt, bw, bh) in astc_cases {
+            assert_eq!(nm_v2_map_mtl_pixel_format(mtl), fmt);
+            assert_eq!(nm_v2_is_bc_format(fmt), 1);
+            assert_eq!(nm_v2_block_width(fmt), bw);
+            assert_eq!(nm_v2_block_height(fmt), bh);
+            assert_eq!(nm_v2_block_size_bytes(fmt), 16);
+        }
+
+        // ASTC 6x6 width=256 => ceil(256/6)=43 blocks * 16B = 688B => 64B-aligned pitch = 704B
+        assert_eq!(
+            nm_v2_required_linear_bytes_per_row(PixelFormat::Astc6x6Ldr as u16, 256),
+            704
+        );
+        // ASTC 8x8 width=256 => 32 blocks * 16B = 512B
+        assert_eq!(
+            nm_v2_required_linear_bytes_per_row(PixelFormat::Astc8x8Ldr as u16, 256),
+            512
+        );
+        // Mip layout for ASTC 6x6 256x256 (3 mips) succeeds and uses exact block dims
+        let mut ml = NmV2LinearMipLayout::default();
+        assert_eq!(
+            nm_v2_compute_linear_mip_layout(256, 256, PixelFormat::Astc6x6Ldr as u16, 3, 1, &mut ml),
+            NM_V2_OK
+        );
+        assert_eq!(ml.level_pitch[0], 704);
+        assert_eq!(ml.level_pitch[1], 384);
+        assert_eq!(ml.level_pitch[2], 192);
     }
 
 }
