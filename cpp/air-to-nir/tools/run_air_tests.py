@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--wgpu-metallib", default="")
     ap.add_argument("--browser-metallib", default="")
     ap.add_argument("--fix338-metallib", default="")
+    ap.add_argument("--celosia-metallib", default="", help="Original Celosia AIR for the A732 derivative regression")
     args = ap.parse_args()
 
     mesa_src, mesa_bld = find_mesa_host(args.mesa_src, args.mesa_build)
@@ -198,6 +199,12 @@ def main():
         if args.fix338_metallib:
             extra_args += ["--fix338", args.fix338_metallib]
         subprocess.check_call([ir3_bin, args.boundary_metallib, args.suite_metallib, ir3_out] + extra_args + corpus_specs)
+
+        if args.celosia_metallib:
+            derivative_bin = os.path.join(tmp, "test_fragment_derivatives")
+            subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_fragment_derivatives.cpp")]
+                                  + core_objs + mesa_libs + ["-o", derivative_bin])
+            subprocess.check_call([derivative_bin, args.celosia_metallib])
 
         # 4. Independently disassemble every emitted .ir3.bin using live ir3-disasm -c 43050a01
         bins = sorted(f for f in os.listdir(ir3_out) if f.endswith(".ir3.bin"))

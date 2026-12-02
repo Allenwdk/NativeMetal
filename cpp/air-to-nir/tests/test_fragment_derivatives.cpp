@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: MIT
+#include "air_to_nir/air_to_nir_cabi.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    std::ifstream file(argv[1], std::ios::binary);
+    const std::vector<uint8_t> metallib((std::istreambuf_iterator<char>(file)), {});
+    NmAirCompiler *compiler = nullptr;
+    if (metallib.empty() || nm_air_compiler_create(NM_AIR_CHIP_ADRENO_732, &compiler) != NM_AIR_OK) return 2;
+
+    NmAirCompileRequest request{};
+    request.metallib_bytes = metallib.data();
+    request.metallib_size = metallib.size();
+    request.function_name = "celosia::fragmentShader";
+    request.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+                    NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_RASTER_SAMPLES_4;
+    NmAirFuncConstValue constants[2]{};
+    for (uint32_t index = 0; index < 2; ++index) {
+        constants[index].index = index;
+        constants[index].type = NM_AIR_FC_BOOL;
+        constants[index].size = 1;
+    }
+    constants[1].data[0] = 1; // isiPad
+    request.func_constants = constants;
+    request.func_constant_count = 2;
+
+    bool passed = true;
+    for (uint8_t has_secondary_textures : {uint8_t{0}, uint8_t{1}}) {
+        constants[0].data[0] = has_secondary_textures;
+        NmAirCompiledShader shader{};
+        const auto status = nm_air_compile(compiler, &request, &shader);
+        const char *code = shader.disasm_utf8;
+        const bool precise = status == NM_AIR_OK && code && std::strstr(code, "dsxpp.1.p") &&
+                             std::strstr(code, "dsypp.1.p") && !std::strstr(code, "dsx (") &&
+                             !std::strstr(code, "dsy (");
+        if (!precise) {
+            std::fprintf(stderr, "Celosia secondary textures=%u: missing precise IR3 derivatives, status=%d %s\n",
+                         has_secondary_textures, status, shader.error_detail_utf8 ? shader.error_detail_utf8 : "");
+        }
+        passed &= precise;
+        nm_air_shader_free(&shader);
+    }
+    nm_air_compiler_destroy(compiler);
+    return passed ? 0 : 1;
+}
