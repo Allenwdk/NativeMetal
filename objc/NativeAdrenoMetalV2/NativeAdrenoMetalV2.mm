@@ -18353,6 +18353,22 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         return;
     }
+#if TARGET_OS_IOS && defined(NM_V2_UKE_WALLPAPER_GRID_TRACE)
+    if (!indirectBuf && _boundTextures[0] && _boundTextures[1] &&
+        _boundTextures[0]->_desc.pixelFormat == MTLPixelFormatBGRA8Unorm &&
+        _boundTextures[1]->_desc.pixelFormat == MTLPixelFormatR32Uint) {
+        static std::atomic<unsigned> samples{0};
+        if (samples.fetch_add(1, std::memory_order_relaxed) < 8) {
+            os_log(OS_LOG_DEFAULT,
+                   "NativeMetal snapshot compute: fn=%{public}@ output=%lux%lu groups=%lux%lux%lu local=%lux%lux%lu threads=%lux%lux%lu",
+                   _pipeline->_function ? _pipeline->_function->_name : nil,
+                   _boundTextures[1]->_desc.width, _boundTextures[1]->_desc.height,
+                   threadgroupsPerGrid.width, threadgroupsPerGrid.height, threadgroupsPerGrid.depth,
+                   threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
+                   nonUniformThreads.width, nonUniformThreads.height, nonUniformThreads.depth);
+        }
+    }
+#endif
     NMV2ComputePipelineState *origPipe = _pipeline;
     NMV2ComputePipelineState *activePipe =
         [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup];
@@ -18820,7 +18836,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return;
         }
     } else {
-        const int32_t drc = nm_v2_batch_dispatch_compute_ex(
+        const int32_t drc = nm_v2_batch_dispatch_compute_grid(
             _cmdBuf->_batch,
             (uint32_t)threadgroupsPerGrid.width,
             (uint32_t)threadgroupsPerGrid.height,
@@ -18828,11 +18844,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             (uint32_t)threadsPerThreadgroup.width,
             (uint32_t)threadsPerThreadgroup.height,
             (uint32_t)threadsPerThreadgroup.depth,
+            (uint32_t)nonUniformThreads.width,
+            (uint32_t)nonUniformThreads.height,
+            (uint32_t)nonUniformThreads.depth,
             ids, gens, kinds, offsets, slots, boundIsWrite, boundCount,
             dispatchPushConsts, dispatchPushConstBytes);
         if (drc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
-                _cmdBuf->_error = nm_make_error(drc, @"nm_v2_batch_dispatch_compute_ex failed");
+                _cmdBuf->_error = nm_make_error(drc, @"nm_v2_batch_dispatch_compute_grid failed");
             }
             return;
         }
@@ -18855,10 +18874,20 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         threadsPerThreadgroup.depth == 0) {
         return;
     }
+    if (threadsPerGrid.width > UINT32_MAX || threadsPerGrid.height > UINT32_MAX ||
+        threadsPerGrid.depth > UINT32_MAX || threadsPerThreadgroup.width > 1024 ||
+        threadsPerThreadgroup.height > 1024 || threadsPerThreadgroup.depth > 64) {
+        if (_cmdBuf) {
+            NMV2_LOCK(_cmdBuf) {
+                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"dispatchThreads grid out of range");
+            }
+        }
+        return;
+    }
     const MTLSize groups = MTLSizeMake(
-        (threadsPerGrid.width + threadsPerThreadgroup.width - 1u) / threadsPerThreadgroup.width,
-        (threadsPerGrid.height + threadsPerThreadgroup.height - 1u) / threadsPerThreadgroup.height,
-        (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1u) / threadsPerThreadgroup.depth);
+        (threadsPerGrid.width - 1u) / threadsPerThreadgroup.width + 1u,
+        (threadsPerGrid.height - 1u) / threadsPerThreadgroup.height + 1u,
+        (threadsPerGrid.depth - 1u) / threadsPerThreadgroup.depth + 1u);
     [self _dispatchInternalWithGrid:groups
                   nonUniformThreads:threadsPerGrid
                      indirectBuffer:nil

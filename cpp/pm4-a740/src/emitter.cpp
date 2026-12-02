@@ -2734,6 +2734,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint32_t gx = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
                 const uint32_t gy = static_cast<uint32_t>(cmd.inline_args[0] >> 32);
                 const uint32_t gz = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                const uint32_t last_group = static_cast<uint32_t>(cmd.inline_args[1] >> 32);
                 const uint32_t lx = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
                 const uint32_t ly = static_cast<uint32_t>(cmd.inline_args[2] >> 32);
                 const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
@@ -2748,9 +2749,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (local_invocations > 1024u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                const uint64_t gsx = static_cast<uint64_t>(gx) * static_cast<uint64_t>(lx);
-                const uint64_t gsy = static_cast<uint64_t>(gy) * static_cast<uint64_t>(ly);
-                const uint64_t gsz = static_cast<uint64_t>(gz) * static_cast<uint64_t>(lz);
+                // Preserve the old full-group record (word zero). For dispatchThreads,
+                // match Turnip's A7xx exact grid and last-local-size registers.
+                const uint32_t last_x = last_group ? (last_group & 0x3ffu) + 1u : lx;
+                const uint32_t last_y = last_group ? ((last_group >> 10) & 0x3ffu) + 1u : ly;
+                const uint32_t last_z = last_group ? ((last_group >> 20) & 0x3fu) + 1u : lz;
+                if ((last_group != 0u && (last_group & 0xfc000000u) != 0x80000000u) ||
+                    last_x > lx || last_y > ly || last_z > lz) {
+                    return NM_EMIT_ERR_INVALID_ARGUMENT;
+                }
+                const uint64_t gsx = static_cast<uint64_t>(gx - 1u) * lx + last_x;
+                const uint64_t gsy = static_cast<uint64_t>(gy - 1u) * ly + last_y;
+                const uint64_t gsz = static_cast<uint64_t>(gz - 1u) * lz + last_z;
                 if (gsx > UINT32_MAX || gsy > UINT32_MAX || gsz > UINT32_MAX) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
@@ -2860,9 +2870,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 // SP_CS_NDRANGE_7 (A7XX: 0xa9df)
                 const auto nd7 = SP_CS_NDRANGE_7(
                     A7XX,
-                    .localsizex = lx - 1,
-                    .localsizey = ly - 1,
-                    .localsizez = lz - 1,
+                    .localsizex = last_x - 1,
+                    .localsizey = last_y - 1,
+                    .localsizez = last_z - 1,
                 );
                 st = writer.emit_reg32(nd7);
                 if (st != NM_EMIT_OK) return st;
