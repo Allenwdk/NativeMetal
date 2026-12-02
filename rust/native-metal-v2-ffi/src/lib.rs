@@ -43,15 +43,22 @@ const DESKTOP_MAX_RELOCS_PER_IB: u32 = 1_048_576;
 const DESKTOP_MAX_SEGMENTS: u32 = 128;
 
 /// Desktop/iOS resident memory quota for `ResourceRegistry` (tracks driver-owned wired GPU BOs
-/// only, excluding host-imported memory). Scales dynamically with unified RAM (`clamp(hw.memsize * 55%,
-/// 4 GiB, 8 GiB)`) so 8 GiB boards retain a 4 GiB safety ceiling while 16 GiB+ boards have headroom
-/// for AAA workloads without triggering wired-memory OOM livelock.
+/// only, excluding host-imported memory). Scales dynamically with unified RAM (`48%` at <= 10 GiB
+/// visible RAM, `55%` above 10 GiB, clamped to `[4 GiB, 8 GiB]`), with an optional
+/// `NATIVE_METAL_MAX_RESIDENT_MIB` override.
 const DESKTOP_MIN_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 #[allow(dead_code)]
 const DESKTOP_MAX_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 
 fn desktop_resident_quota_bytes() -> u64 {
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    if let Ok(val) = std::env::var("NATIVE_METAL_MAX_RESIDENT_MIB") {
+        if let Ok(mib) = val.trim().parse::<u64>() {
+            if mib >= 512 {
+                return mib.saturating_mul(1024 * 1024);
+            }
+        }
+    }
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     {
         unsafe extern "C" {
             fn sysctlbyname(
@@ -74,7 +81,8 @@ fn desktop_resident_quota_bytes() -> u64 {
             )
         };
         if rc == 0 && memsize > 0 {
-            let scaled = (memsize / 100).saturating_mul(55);
+            let pct = if memsize <= 10 * 1024 * 1024 * 1024 { 48 } else { 55 };
+            let scaled = (memsize / 100).saturating_mul(pct);
             return scaled.clamp(DESKTOP_MIN_RESIDENT_BYTES, DESKTOP_MAX_RESIDENT_BYTES);
         }
     }

@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char *kRevision = "air-to-nir-v24-uke-2077-sync+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+constexpr const char *kRevision = "air-to-nir-v25-uke-2077-pr64+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -62,10 +62,11 @@ uint32_t last_bit_u32(uint32_t mask) {
 
 constexpr uint32_t kHarvestSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4;
+    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 | NM_AIR_FLAG_TIER2_ARGBUF;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
+std::string g_fc_harvest_default_path;
 
 std::string json_escape_ident(const std::string &s) {
     std::string out;
@@ -92,8 +93,15 @@ std::string json_escape_ident(const std::string &s) {
 void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
-    const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
-    if (!log_path || log_path[0] == '\0') return;
+    const char *env_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
+    std::string log_path;
+    if (env_path && env_path[0] != '\0') {
+        log_path = env_path;
+    } else {
+        std::lock_guard<std::mutex> lk(g_fc_harvest_mu);
+        log_path = g_fc_harvest_default_path;
+    }
+    if (log_path.empty()) return;
     if (!req || !req->metallib_bytes || req->metallib_size == 0 || fn_name.empty()) return;
     if (arc.slice_size == 0 || arc.slice_offset > req->metallib_size ||
         arc.slice_size > req->metallib_size - arc.slice_offset) {
@@ -160,14 +168,14 @@ void maybe_log_fc_harvest(const NmAirCompileRequest *req,
     line += "]}\n";
 
     std::lock_guard<std::mutex> lk(g_fc_harvest_mu);
-    const std::string dedup_key = std::string(log_path) + '\0' + line;
+    const std::string dedup_key = log_path + '\0' + line;
     if (g_fc_harvest_seen.size() < 4096u) {
         if (!g_fc_harvest_seen.insert(dedup_key).second) return;
     } else if (g_fc_harvest_seen.count(dedup_key)) {
         return;
     }
 
-    const int fd = ::open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    const int fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) return;
     size_t off = 0u;
     while (off < line.size()) {
@@ -1137,6 +1145,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
+    lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
     lopts.raster_sample_count = (req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
@@ -1744,6 +1753,11 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
     std::free(shader->reflection.inline_samplers);
     std::free(shader->reflection.imm_words);
     std::memset(shader, 0, sizeof(*shader));
+}
+
+extern "C" void nm_air_set_fc_harvest_log_path(const char *path) {
+    std::lock_guard<std::mutex> lk(g_fc_harvest_mu);
+    g_fc_harvest_default_path = (path && path[0] != '\0') ? path : "";
 }
 
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,

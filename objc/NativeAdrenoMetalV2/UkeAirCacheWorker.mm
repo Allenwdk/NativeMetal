@@ -19,6 +19,12 @@ constexpr uint32_t kChip = NM_AIR_CHIP_ADRENO_732;
 constexpr char kSource[] = "/private/var/mobile/tmp/com.apple.backboardd/NativeAdrenoMetalV2-air-cache";
 constexpr char kBacking[] = "/private/var/mobile/Library/Caches/org.unixnu.metal";
 constexpr char kDestination[] = "/private/var/mobile/Library/Caches/org.unixnu.metal/air-v3";
+constexpr char kSourceFcManifest[] =
+    "/private/var/mobile/tmp/com.apple.backboardd/NativeAdrenoMetalV2-air-cache/fc-manifest.jsonl";
+constexpr char kDestFcManifestTmp[] =
+    "/private/var/mobile/Library/Caches/org.unixnu.metal/.backboardd-fc-manifest.jsonl.tmp";
+constexpr char kDestFcManifest[] =
+    "/private/var/mobile/Library/Caches/org.unixnu.metal/backboardd-fc-manifest.jsonl";
 constexpr char kMount[] = "/System/Library/Extensions/NativeAdrenoMetal.cache";
 constexpr char kMountedCache[] = "/System/Library/Extensions/NativeAdrenoMetal.cache/air-v3";
 constexpr unsigned kMaxTracked = 4096;
@@ -111,6 +117,63 @@ bool shared_hit(const NmAirCacheKey &key) {
     return true;
 }
 
+void mirror_backboardd_fc_manifest() {
+    const int inFd = open(kSourceFcManifest, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (inFd < 0) return;
+    struct stat st{};
+    if (fstat(inFd, &st) != 0 || !S_ISREG(st.st_mode) || !trusted(st) ||
+        st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+        close(inFd);
+        return;
+    }
+    static off_t lastSize = -1;
+    static time_t lastMtimeSec = 0;
+    static long lastMtimeNsec = -1;
+    if (st.st_size == lastSize &&
+        st.st_mtimespec.tv_sec == lastMtimeSec &&
+        st.st_mtimespec.tv_nsec == lastMtimeNsec) {
+        close(inFd);
+        return;
+    }
+    std::string buf(static_cast<size_t>(st.st_size), '\0');
+    size_t got = 0;
+    while (got < buf.size()) {
+        const ssize_t n = read(inFd, buf.data() + got, buf.size() - got);
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    close(inFd);
+    if (got == 0) return;
+    buf.resize(got);
+
+    (void)unlink(kDestFcManifestTmp);
+    const int outFd = open(kDestFcManifestTmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (outFd < 0) return;
+    size_t put = 0;
+    bool ok = true;
+    while (put < buf.size()) {
+        const ssize_t n = write(outFd, buf.data() + put, buf.size() - put);
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        put += static_cast<size_t>(n);
+    }
+    if (ok && (fchmod(outFd, 0644) != 0 || fsync(outFd) != 0)) {
+        ok = false;
+    }
+    close(outFd);
+    if (!ok || rename(kDestFcManifestTmp, kDestFcManifest) != 0) {
+        (void)unlink(kDestFcManifestTmp);
+        return;
+    }
+    lastSize = st.st_size;
+    lastMtimeSec = st.st_mtimespec.tv_sec;
+    lastMtimeNsec = st.st_mtimespec.tv_nsec;
+    os_log(OS_LOG_DEFAULT, "NativeMetal AIR worker mirrored fc-manifest bytes=%zu path=%{public}s",
+           buf.size(), kDestFcManifest);
+}
+
 void publish_new_entries() {
     static unsigned poll = 0;
     static int last_state = -1;
@@ -179,6 +242,7 @@ void publish_new_entries() {
         os_log(OS_LOG_DEFAULT, "NativeMetal AIR worker published=%u verified_in_shared_mount=%zu",
                stored, verified.size());
     }
+    mirror_backboardd_fc_manifest();
 }
 
 } // namespace
