@@ -1694,8 +1694,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v23-uke-upstream-5prs+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v23-uke-upstream-5prs compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v24-uke-2077-sync+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v24-uke-2077-sync compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }

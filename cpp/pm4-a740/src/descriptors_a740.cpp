@@ -724,9 +724,8 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
         array_layers == 0 || array_layers > 2048u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const bool is_bc = is_bc_tex_format(pixel_format);
-    const uint32_t bw = is_bc ? 4u : 1u;
-    const uint32_t bh = is_bc ? 4u : 1u;
+    uint32_t bw = 1u, bh = 1u;
+    tex_format_block_dim(pixel_format, bw, bh);
     const uint32_t cpp = tex_format_block_bytes(pixel_format);
     if (cpp == 0) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);

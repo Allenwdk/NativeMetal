@@ -647,19 +647,20 @@ pub struct NmV2Device {
     chip_id: u32,
     next_batch_id: AtomicU64,
     /// Highest fence value already retired in `DeviceInner` (0-lock fast-path return for `nm_v2_wait_fence`).
+    #[allow(dead_code)]
     retired_fence: AtomicU64,
     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     wait_fence_handle: Option<(u32, u32)>,
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     queue_id: u32,
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
     /// `nm_v2_resource_mark_cpu_written` queuing, drained at commit / CPU-read / destroy boundaries.
     pending_cpu_writes: Mutex<Vec<NmResourceToken>>,
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     lrz_tracker: Mutex<NmPm4LrzTracker>,
     inner: Mutex<DeviceInner>,
 }
@@ -720,11 +721,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     };
     let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
     let chip_id = backend.device_info().chip_id;
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let wait_fence_handle = backend.transport().wait_fence_handle();
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let queue_id = backend.queue_id() as u32;
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
     let status_page_ptr = backend.status_page_raw_ptr();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let dev = Box::new(NmV2Device {
@@ -732,14 +733,14 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         chip_id,
         next_batch_id: AtomicU64::new(1),
         retired_fence: AtomicU64::new(0),
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         wait_fence_handle,
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         queue_id,
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         status_page_ptr,
         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
         inner: Mutex::new(DeviceInner {
             backend,
@@ -6599,6 +6600,7 @@ fn batch_commit_impl(
         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the 2 MiB LRZ BO.
+        #[allow(unused_variables)]
         let (as_gen, prepared, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals) = {
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
@@ -6628,8 +6630,11 @@ fn batch_commit_impl(
                 }
             };
 
+            #[allow(unused_mut)]
             let mut lrz_va = 0u64;
+            #[allow(unused_mut)]
             let mut lrz_bytes = 0u32;
+            #[allow(unused_mut)]
             let mut lrz_reset = false;
             let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
                 Vec::new()
@@ -6892,6 +6897,7 @@ fn batch_commit_impl(
         }
 
         // Cache diagnostic env flags once per process (zero per-submit libc getenv locking).
+        #[allow(dead_code)]
         struct CommitDiagEnv {
             dump_commit: bool,
             skip_compute: bool,
@@ -6943,8 +6949,11 @@ fn batch_commit_impl(
                 .unwrap_or(0),
         });
         let dump_commit = diag.dump_commit;
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let skip_compute = diag.skip_compute;
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let skip_shaders = diag.skip_shaders;
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let dump_pm4_dir = diag.dump_pm4_dir.as_deref();
         if dump_commit {
             eprintln!(
@@ -6957,7 +6966,7 @@ fn batch_commit_impl(
         }
         for root_tok in clean_roots {
             if let Err(e) = g.backend.make_gpu_visible(root_tok) {
-                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
                 unsafe {
                     nm_pm4_a740_result_free(&mut seg_res);
                 }
@@ -6982,7 +6991,7 @@ fn batch_commit_impl(
         let prepared_submit = match g.lifecycle.prepare_submit(&g.registry, &frozen) {
             Ok(p) => p,
             Err(e) => {
-                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
                 unsafe {
                     nm_pm4_a740_result_free(&mut seg_res);
                 }

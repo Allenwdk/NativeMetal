@@ -2046,19 +2046,19 @@ static inline BOOL nm_v2_vm_range_is_mapped_rw(uint64_t startVa, uint64_t byteLe
     uint32_t totalSteps = 0u;
     while (cursor < endVa) {
         if (++totalSteps > 128u) return NO;
-        mach_vm_address_t addr = (mach_vm_address_t)cursor;
-        mach_vm_size_t size = 0;
+        NMV2RegionAddress addr = (NMV2RegionAddress)cursor;
+        NMV2RegionSize size = 0;
         natural_t depth = 0;
         BOOL foundLeaf = NO;
         vm_region_submap_info_data_64_t info{};
         for (uint32_t sub = 0u; sub < 16u; ++sub) {
             mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-            const kern_return_t kr = mach_vm_region_recurse(
+            const kern_return_t kr = nm_v2_region_recurse(
                 mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &count);
-            if (kr != KERN_SUCCESS || addr > (mach_vm_address_t)cursor || size == 0) return NO;
+            if (kr != KERN_SUCCESS || addr > (NMV2RegionAddress)cursor || size == 0) return NO;
             if (info.is_submap) {
                 depth += 1u;
-                addr = (mach_vm_address_t)cursor;
+                addr = (NMV2RegionAddress)cursor;
                 continue;
             }
             foundLeaf = YES;
@@ -7733,6 +7733,7 @@ struct NMV2FlatStitchNode {
 
 @interface NMV2Library : NMV2Object <MTLLibrary> {
 @public
+    NMV2Lock _lock;
     __weak id<MTLDevice> _device;
     NSData *_metallibData;
     id _appleLibrary;
@@ -11342,7 +11343,7 @@ static NMV2TransientBO *nm_v2_alloc_transient_bo(id<MTLDevice> device, uint16_t 
 // Acquire a pooled raw arena chunk without eagerly zeroing the entire chunk; callers MUST
 // initialize/zero every sub-allocated slice before GPU consumption. Sets `_highWaterBytes`
 // to full capacity so if a chunk is ever popped via `nm_v2_alloc_transient_bo`, it still zeroes.
-static NMV2TransientBO *nm_v2_alloc_raw_transient_chunk(id<MTLDevice> device, uint16_t kind,
+[[maybe_unused]] static NMV2TransientBO *nm_v2_alloc_raw_transient_chunk(id<MTLDevice> device, uint16_t kind,
                                                         uint64_t chunkBytes) {
     NMV2DeviceState *st = nm_v2_state(device);
     if (!st || !st->_dev || chunkBytes == 0ULL) return nil;
@@ -13379,15 +13380,18 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     if (!src) return nil;
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = src->_device;
+    fn->_parentLibrary = src->_parentLibrary;
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_specializedBitcodeData = src->_specializedBitcodeData;
     fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+    fn->_usesBufferVaTable = src->_usesBufferVaTable;
     NMV2_LOCK(src) {
         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
@@ -13460,6 +13464,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
     fn->_usesArgbufSlots = src->_usesArgbufSlots;
     fn->_usesDescSet1 = src->_usesDescSet1;
+    fn->_usesTexturePresence = src->_usesTexturePresence;
     fn->_hasBindingReflection = src->_hasBindingReflection;
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
@@ -15953,6 +15958,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         }
         NMV2_LOCK(self) {
             [_retainedObjects addObject:standalone];
+            _descArenaOffset += (uint64_t)sliceBytes;
         }
         return standalone;
     }
@@ -15974,6 +15980,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
                                             chunk->_res.token_kind,
                                             chunk->_res.token_flags);
         }
+        _descArenaOffset += (uint64_t)sliceBytes;
     }
     memset((uint8_t *)chunk->_res.cpu_ptr + off, 0, poolBytes);
     if (outOffset) *outOffset = off;
@@ -19209,8 +19216,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const NSUInteger dBOX = destinationOrigin.x / sBi.blockW, dBOY = destinationOrigin.y / sBi.blockH;
     const NSUInteger bW = (NSUInteger)((sourceSize.width + sBi.blockW - 1u) / sBi.blockW);
     const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, sBi.blockH);
-    const NSUInteger sBH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sh, sBi.blockH);
-    const NSUInteger dBH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)dh, sBi.blockH);
     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
@@ -19560,7 +19565,6 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const NSUInteger bOY = destinationOrigin.y / bi.blockH;
     const NSUInteger bW = (NSUInteger)((sourceSize.width + bi.blockW - 1u) / bi.blockW);
     const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, bi.blockH);
-    const NSUInteger bLH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
     const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
     const uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || sourceOffset > s->_length) {
@@ -19991,7 +19995,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     const NSUInteger bOY = sourceOrigin.y / bi.blockH;
     const NSUInteger bW = (NSUInteger)((sourceSize.width + bi.blockW - 1u) / bi.blockW);
     const NSUInteger bH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)sourceSize.height, bi.blockH);
-    const NSUInteger bLH = (NSUInteger)nm_v2_block_rows_for_height((uint64_t)lh, bi.blockH);
     const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
     const uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes;
     if (effBpr < rowBytes || effBpr > UINT32_MAX || destinationOffset > d->_length) {
@@ -27466,7 +27469,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
         id appleLib = nil;
         NMV2Library *parentLib = cf->_parentLibrary;
         if (parentLib) {
-            @synchronized(parentLib) {
+            NMV2_LOCK(parentLib) {
                 appleLib = parentLib->_appleLibrary;
             }
         }
@@ -27494,7 +27497,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
                                     libErr ? (libErr.localizedDescription.UTF8String ?: "unknown") : "nil");
                 } else {
                     if (parentLib) {
-                        @synchronized(parentLib) {
+                        NMV2_LOCK(parentLib) {
                             if (!parentLib->_appleLibrary) {
                                 parentLib->_appleLibrary = appleLib;
                             } else {
@@ -28050,15 +28053,19 @@ static const char *nm_v2_compiler_rev_str(void) {
 static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = src->_device;
+    fn->_parentLibrary = src->_parentLibrary;
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
     fn->_options = src->_options;
     fn->_metallibData = src->_metallibData;
+    fn->_specializedBitcodeData = src->_specializedBitcodeData;
     fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+    fn->_usesBufferVaTable = src->_usesBufferVaTable;
+    fn->_usesTexturePresence = src->_usesTexturePresence;
     [fn _copyFunctionConstantMetadataFrom:src];
     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
     memcpy(fn->_fcHash, src->_fcHash, 32);
