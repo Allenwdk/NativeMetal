@@ -19,6 +19,7 @@
 #include "air_to_nir_internal.hpp"
 #endif
 #include "reflection_fixture.hpp"
+#include "../../../objc/NativeAdrenoMetalV2/nm_v2_ycbcr_convert_air.h"
 
 using namespace nm::air;
 
@@ -4642,6 +4643,60 @@ bool test_v23_argbuf_layout_nested_and_imageio() {
     return true;
 }
 
+static bool test_ycbcr_convert_air_compile() {
+    const uint32_t chips[] = {NM_AIR_CHIP_ADRENO_732, NM_AIR_CHIP_ADRENO_740};
+    for (uint32_t chip : chips) {
+        NmAirCompiler *compiler = nullptr;
+        if (nm_air_compiler_create(chip, &compiler) != NM_AIR_OK || !compiler) {
+            std::fprintf(stderr, "[FAIL] ycbcr_convert: compiler_create failed for chip 0x%x\n", chip);
+            return false;
+        }
+        NmAirCompileRequest req{};
+        req.bitcode_bytes = kNMV2YCbCrConvertAir;
+        req.bitcode_size = kNMV2YCbCrConvertAirSize;
+        req.function_name = "ycbcr_convert";
+        req.flags = NM_AIR_FLAG_BINDLESS;
+        NmAirCompiledShader sh{};
+        const NmAirStatus st = nm_air_compile(compiler, &req, &sh);
+        if (st != NM_AIR_OK || !sh.ir3_bytes || sh.ir3_byte_count == 0 ||
+            sh.reflection.stage != NM_AIR_STAGE_COMPUTE) {
+            std::fprintf(stderr, "[FAIL] ycbcr_convert compile failed chip=0x%x st=%d stage=%u err=%s\n",
+                         chip, st, sh.reflection.stage, sh.error_detail_utf8 ? sh.error_detail_utf8 : "");
+            nm_air_shader_free(&sh);
+            nm_air_compiler_destroy(compiler);
+            return false;
+        }
+        bool hasBuf0 = false, hasBuf1 = false, hasTex0 = false;
+        for (uint32_t i = 0; i < sh.reflection.binding_count; ++i) {
+            const NmAirBinding &b = sh.reflection.bindings[i];
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index == 0u &&
+                (b.access & NM_AIR_ACCESS_WRITE) == 0u) {
+                hasBuf0 = true;
+            } else if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index == 1u &&
+                       b.buffer_size == 64u) {
+                hasBuf1 = true;
+            } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index == 0u &&
+                       (b.access & NM_AIR_ACCESS_WRITE) != 0u) {
+                hasTex0 = true;
+            }
+        }
+        if (!hasBuf0 || !hasBuf1 || !hasTex0) {
+            std::fprintf(stderr, "[FAIL] ycbcr_convert bindings chip=0x%x buf0=%d buf1=%d tex0=%d count=%u\n",
+                         chip, hasBuf0 ? 1 : 0, hasBuf1 ? 1 : 0, hasTex0 ? 1 : 0,
+                         sh.reflection.binding_count);
+            nm_air_shader_free(&sh);
+            nm_air_compiler_destroy(compiler);
+            return false;
+        }
+        std::printf("[PASS] ycbcr_convert AIR->IR3 chip=0x%x (%zu bytes, pvtmem=%u, full=%u, half=%u)\n",
+                     chip, (size_t)sh.ir3_byte_count, sh.reflection.pvtmem_size_bytes,
+                     sh.reflection.full_reg_footprint, sh.reflection.half_reg_footprint);
+        nm_air_shader_free(&sh);
+        nm_air_compiler_destroy(compiler);
+    }
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -4700,6 +4755,7 @@ int main() {
     if (!test_v21_tier2_argbuf_global_addr_no_tier1_hijack(ir3)) ++failures;
     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
+    if (!test_ycbcr_convert_air_compile()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
