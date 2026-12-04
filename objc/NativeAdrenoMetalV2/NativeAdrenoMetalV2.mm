@@ -9765,6 +9765,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     uint32_t _vertexBindingCount;
     NmV2VertexAttrDesc _vertexAttrs[kNMV2MaxVertexAttrs];
     uint32_t _vertexAttrCount;
+    BOOL _openGLModeEnabled;
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
@@ -10381,6 +10382,9 @@ struct NMV2SingleSampleResolveCopy {
     float _depthSlopeScale;
     float _depthBiasClamp;
     uint32_t _depthClipClamp;
+    BOOL _passOpenGLModeEnabled;
+    BOOL _lastEffectiveOpenGLMode;
+    BOOL _viewportTransformEnabled;
     BOOL _depthBiasDirty;
     BOOL _pipelineStateDirty;
     BOOL _depthStencilDirty;
@@ -12917,10 +12921,6 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
             !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
             (!_desc || (!nm_v2_is_compressed_mtl_pixel_format(_desc.pixelFormat) && _desc.sampleCount <= 1)));
-}
-- (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
-    (void)level;
-    (void)slice;
 }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
@@ -23173,10 +23173,21 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
     enc->_viewportCount = 1u;
     enc->_scissorCount = 1u;
+    BOOL passOpenGLMode = NO;
+    {
+        SEL glModeSel = sel_registerName("openGLModeEnabled");
+        if ([desc respondsToSelector:glModeSel]) {
+            passOpenGLMode = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
+        }
+    }
+    enc->_passOpenGLModeEnabled = passOpenGLMode;
+    enc->_lastEffectiveOpenGLMode = NO;
+    enc->_viewportTransformEnabled = YES;
     // pm4-a740 `emit_metal_default_dynamic_state` already emits exact (0,0,W,H,0,1) default
     // viewport/scissor and (0,0,0,0) blend color on pass begin; leave dirty=NO so passes using
     // default dynamic state skip redundant FFI calls and avoid per-tile GMEM viewport resets!
-    enc->_viewportScissorDirty = NO;
+    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
+    enc->_viewportScissorDirty = passOpenGLMode ? YES : NO;
     enc->_cullMode = NM_CULL_NONE;
     // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
     enc->_frontFacingCw = 1u;
@@ -23192,7 +23203,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     enc->_depthSlopeScale = 0.0f;
     enc->_depthBiasClamp = 0.0f;
     enc->_depthClipClamp = 0u;
-    enc->_depthBiasDirty = NO;
+    enc->_depthBiasDirty = passOpenGLMode ? YES : NO;
     enc->_pipelineStateDirty = NO;
     enc->_depthStencilDirty = NO;
     enc->_vertexBuffersDirty = NO;
@@ -27366,7 +27377,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _primitiveRestartIndex = (uint32_t)index;
 }
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
-- (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setViewportTransformEnabled:(BOOL)enabled {
+    if (_ended) return;
+    const BOOL val = enabled ? YES : NO;
+    if (_viewportTransformEnabled != val) {
+        _viewportTransformEnabled = val;
+        _depthBiasDirty = YES;
+    }
+}
 - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setColorResolveTexture:(id<MTLTexture>)texture
@@ -27375,14 +27393,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                          level:(NSUInteger)level
                        atIndex:(NSUInteger)index {
     (void)texture; (void)slice; (void)depthPlane; (void)level; (void)index;
-}
-- (void)setColorResolveTexture:(id<MTLTexture>)texture
-                         slice:(NSUInteger)slice
-                    depthPlane:(NSUInteger)depthPlane
-                         level:(NSUInteger)level
-                       yInvert:(BOOL)yInvert
-                       atIndex:(NSUInteger)index {
-    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)yInvert; (void)index;
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
     (void)count; (void)viewMappings;
@@ -27421,6 +27431,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _pipeline = pso;
     nm_v2_cb_retain_fast(_cmdBuf, pso);
     _pipelineStateDirty = YES;
+    {
+        const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
+        if (newEffGl != _lastEffectiveOpenGLMode) {
+            _viewportScissorDirty = YES;
+            _depthBiasDirty = YES;
+        }
+    }
     // Only dirty VS/FS bindless stages whose descriptor layout, UBO/RW reflection, inline samplers,
     // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO, or whose
     // shader reads a higher slot than the slice emitted for that PSO covers.
@@ -27473,6 +27490,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
     const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
     NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
+    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
+    const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
     for (uint32_t i = 0; i < count; ++i) {
         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
         const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
@@ -27504,7 +27523,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         entries[i].scissor_w = (uint32_t)sw;
         entries[i].scissor_h = (uint32_t)sh;
         entries[i].viewport_index = i;
-        entries[i].reserved = 0u;
+        entries[i].flags = vpFlags;
     }
     if (![self _flushPendingIndexedDraws]) return;
     const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
@@ -27512,6 +27531,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self _recordError:rc message:@"setViewports/setScissorRects failed"];
     }
     _viewportScissorDirty = NO;
+    _lastEffectiveOpenGLMode = effectiveOpenGLMode;
     _cmdBuf->_hasGpuCommands = YES;
 }
 
@@ -28093,6 +28113,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NMV2BindlessRefStorage blRefs[2];
     uint32_t blCount = 0u;
 
+    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     const BOOL pipelineJustChanged = _pipelineStateDirty;
     BOOL needDepthBias = _depthBiasDirty;
     if (_pipelineStateDirty) {
@@ -28134,7 +28155,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             bnd.flags |= NM_V2_DRAW_BUNDLE_FS_PREFETCH;
             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
         }
-        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u) {
+        if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
+            !_viewportTransformEnabled || effectiveOpenGLMode) {
             needDepthBias = YES;
         }
     }
@@ -28143,6 +28165,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
         const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
         const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+        const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
         for (uint32_t i = 0; i < count; ++i) {
             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
@@ -28171,7 +28194,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             vpEntries[i].scissor_w = (uint32_t)sw;
             vpEntries[i].scissor_h = (uint32_t)sh;
             vpEntries[i].viewport_index = i;
-            vpEntries[i].reserved = 0u;
+            vpEntries[i].flags = vpFlags;
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_VIEWPORTS;
         bnd.viewports = vpEntries;
@@ -28190,6 +28213,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         uint32_t dbFlags = NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE;
         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+        }
+        if (effectiveOpenGLMode) {
+            dbFlags |= NM_V2_DEPTH_BIAS_DEPTH_CLIP_NEG1_TO_1;
+        }
+        if (!_viewportTransformEnabled) {
+            dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_BIAS;
         bnd.depth_bias = _depthBias;
@@ -28757,6 +28786,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _cmdBuf->_hasGpuCommands = YES;
     }
     if (pipelineJustChanged) _pipelineStateDirty = NO;
+    if (_viewportScissorDirty || needDepthBias) _lastEffectiveOpenGLMode = effectiveOpenGLMode;
     if (_viewportScissorDirty) _viewportScissorDirty = NO;
     if (_blendColorDirty) _blendColorDirty = NO;
     if (needDepthBias) _depthBiasDirty = NO;
@@ -29743,7 +29773,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setDepthCleared {}
 - (void)setStencilCleared {}
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
-- (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setViewportTransformEnabled:(BOOL)enabled {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setViewportTransformEnabled:enabled]; }];
+}
 - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setColorResolveTexture:(id<MTLTexture>)texture
@@ -29752,14 +29784,6 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                          level:(NSUInteger)level
                        atIndex:(NSUInteger)index {
     (void)texture; (void)slice; (void)depthPlane; (void)level; (void)index;
-}
-- (void)setColorResolveTexture:(id<MTLTexture>)texture
-                         slice:(NSUInteger)slice
-                    depthPlane:(NSUInteger)depthPlane
-                         level:(NSUInteger)level
-                       yInvert:(BOOL)yInvert
-                       atIndex:(NSUInteger)index {
-    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)yInvert; (void)index;
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
     (void)count; (void)viewMappings;
@@ -33619,6 +33643,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     id appleFn = CFBridgingRelease(
         ((void *(*)(struct objc_super *, SEL, void *, id, MTLFunctionType))objc_msgSendSuper)(
             &sup, sel, ir, inputsDesc, fnType));
+    if (!appleFn) {
+        nm_v2_oslog_err("newFunctionWithGLCoreIR:inputsDescription: super returned nil (type=%lu)",
+                        (unsigned long)fnType);
+    }
     return [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLCoreIR:inputsDescription:"];
 }
 - (id<MTLFunction>)newFunctionWithGLCoreIR:(void *)ir functionType:(MTLFunctionType)fnType {
@@ -33629,6 +33657,9 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     id appleFn = CFBridgingRelease(
         ((void *(*)(struct objc_super *, SEL, void *, MTLFunctionType))objc_msgSendSuper)(
             &sup, sel, ir, fnType));
+    if (!appleFn) {
+        nm_v2_oslog_err("newFunctionWithGLCoreIR: super returned nil (type=%lu)", (unsigned long)fnType);
+    }
     return [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLCoreIR:"];
 }
 - (id<MTLFunction>)newFunctionWithGLIR:(void *)ir inputsDescription:(id)inputsDesc functionType:(MTLFunctionType)fnType {
@@ -33639,6 +33670,10 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     id appleFn = CFBridgingRelease(
         ((void *(*)(struct objc_super *, SEL, void *, id, MTLFunctionType))objc_msgSendSuper)(
             &sup, sel, ir, inputsDesc, fnType));
+    if (!appleFn) {
+        nm_v2_oslog_err("newFunctionWithGLIR:inputsDescription: super returned nil (type=%lu)",
+                        (unsigned long)fnType);
+    }
     return [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLIR:inputsDescription:"];
 }
 - (id<MTLFunction>)newFunctionWithGLIR:(void *)ir functionType:(MTLFunctionType)fnType {
@@ -33649,6 +33684,9 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
     id appleFn = CFBridgingRelease(
         ((void *(*)(struct objc_super *, SEL, void *, MTLFunctionType))objc_msgSendSuper)(
             &sup, sel, ir, fnType));
+    if (!appleFn) {
+        nm_v2_oslog_err("newFunctionWithGLIR: super returned nil (type=%lu)", (unsigned long)fnType);
+    }
     return [self _nmV2WrapAppleFunction:appleFn functionType:fnType sourceName:"newFunctionWithGLIR:"];
 }
 - (id<MTLFunction>)_nmV2NewFunctionWithRawGLESIR:(const void *)ir
@@ -34896,8 +34934,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]]) {
-        nm_v2_diag_logf("newRenderPipelineState -> nil (foreign vs class=%s)",
-                        descriptor.vertexFunction ? class_getName(object_getClass(descriptor.vertexFunction)) : "nil");
+        const char *vsCls = descriptor.vertexFunction ? class_getName(object_getClass(descriptor.vertexFunction)) : "nil";
+        const char *fsCls = descriptor.fragmentFunction ? class_getName(object_getClass(descriptor.fragmentFunction)) : "nil";
+        nm_v2_diag_logf("newRenderPipelineState -> nil (foreign vs class=%s fs=%s)", vsCls, fsCls);
+        nm_v2_oslog_err("newRenderPSO: invalid vertexFunction class=%s fs=%s", vsCls, fsCls);
         if (error) {
             *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
                                    @"render pipeline requires valid NativeAdrenoMetalV2 vertex function");
@@ -35336,11 +35376,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
         }
     }
+    BOOL openGLModeEnabled = NO;
+    {
+        SEL glModeSel = sel_registerName("openGLModeEnabled");
+        if ([descriptor respondsToSelector:glModeSel]) {
+            openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
+        }
+    }
     uint8_t cacheDigest[16]{};
     const uint64_t featureBits =
         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
-        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL);
+        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
+        (openGLModeEnabled ? (1ULL << 39) : 0ULL);
     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,
@@ -35615,6 +35663,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         ext2.ext2_flags |= NM_V2_RP_EXT2_LOGIC_OP_ENABLE |
                            ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
     }
+    if (openGLModeEnabled) {
+        ext2.ext2_flags |= NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1;
+    }
+    pso->_openGLModeEnabled = openGLModeEnabled;
     pso->_ext2 = ext2;
     pso->_hasExt2 = YES;
     pso->_fsPrefetch = fsFn->_fsPrefetch;

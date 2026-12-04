@@ -232,10 +232,12 @@ enum NmIbSegmentFlags {
 /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
 #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
 #define NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE (1u << 1)
-#define NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE  (1u << 2)
-#define NM_DEPTH_BIAS_CULL_SHIFT           3u
-#define NM_DEPTH_BIAS_CULL_MASK            0x3u
-#define NM_DEPTH_BIAS_FLAG_FRONT_CW        (1u << 5)
+#define NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE       (1u << 2)
+#define NM_DEPTH_BIAS_CULL_SHIFT                3u
+#define NM_DEPTH_BIAS_CULL_MASK                 0x3u
+#define NM_DEPTH_BIAS_FLAG_FRONT_CW             (1u << 5)
+#define NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 (1u << 6)
+#define NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE     (1u << 7)
 
 typedef enum NmEmitStatus {
     NM_EMIT_OK                                = 0,
@@ -386,6 +388,9 @@ typedef struct NmRenderPipelinePayload {
     uint32_t reserved;
 } NmRenderPipelinePayload;
 
+/* NmViewportScissorPayload.flags bits. */
+#define NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1   (1u << 0)
+
 typedef struct NmViewportScissorPayload {
     float origin_x;
     float origin_y;
@@ -495,9 +500,10 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_EXT2_FLAG_HAS_PSIZE           (1u << 2)
 #define NM_EXT2_FLAG_ALPHA_TO_COVERAGE   (1u << 3)
 #define NM_EXT2_FLAG_ALPHA_TO_ONE        (1u << 4)
-#define NM_EXT2_FLAG_RASTER_DISCARD      (1u << 5)
-#define NM_EXT2_FLAG_LOGIC_OP_ENABLE     (1u << 6)
-#define NM_EXT2_FLAG_LOGIC_OP_SHIFT      8u
+#define NM_EXT2_FLAG_RASTER_DISCARD        (1u << 5)
+#define NM_EXT2_FLAG_LOGIC_OP_ENABLE       (1u << 6)
+#define NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1  (1u << 7)
+#define NM_EXT2_FLAG_LOGIC_OP_SHIFT        8u
 #define NM_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << NM_EXT2_FLAG_LOGIC_OP_SHIFT)
 
 typedef struct NmRenderPipelineMrtExtPayload {
