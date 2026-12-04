@@ -7729,6 +7729,7 @@ struct NMV2FlatStitchNode {
 - (NSArray *)tileBindings { return @[]; }
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
+- (NSUInteger)usageFlags { return 0; }
 @end
 
 @interface NMV2ComputePipelineReflection : MTLComputePipelineReflection {
@@ -22904,6 +22905,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
 - (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       atIndex:(NSUInteger)index {
+    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)index;
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert
+                       atIndex:(NSUInteger)index {
+    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)yInvert; (void)index;
+}
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
     (void)count; (void)viewMappings;
 }
@@ -24984,6 +25000,21 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setStencilCleared {}
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
 - (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       atIndex:(NSUInteger)index {
+    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)index;
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert
+                       atIndex:(NSUInteger)index {
+    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)yInvert; (void)index;
+}
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
     (void)count; (void)viewMappings;
 }
@@ -25719,6 +25750,7 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 }
 // Explicit A740 hardware limits & honest capabilities (Contract 7).
 - (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxFramebufferStorageBits { return 512; }
 - (NSUInteger)maxVertexBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxFragmentBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxComputeBuffers { return kNMV2MaxComputeBufferSlots; }

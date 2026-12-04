@@ -7800,6 +7800,19 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         252 => PixelFormat::Depth32Float as u16,        // MTLPixelFormatDepth32Float
         253 => PixelFormat::Stencil8 as u16,            // MTLPixelFormatStencil8
         260 => PixelFormat::Depth32FloatStencil8 as u16,// MTLPixelFormatDepth32Float_Stencil8
+        // Apple internal 4-channel padded GLES RGB formats (AppleMetalGLRenderer maps GL_RGB*
+        // to 300..304 / 313..315 / 323..325 with RGBA storage and {R,G,B,1} view swizzles).
+        300 => PixelFormat::Rgba8Unorm as u16,          // MTLPixelFormatRGB8Unorm
+        301 => PixelFormat::Rgba8UnormSrgb as u16,      // MTLPixelFormatRGB8Unorm_sRGB
+        302 => PixelFormat::Rgba8Snorm as u16,          // MTLPixelFormatRGB8Snorm
+        303 => PixelFormat::Rgba8Uint as u16,           // MTLPixelFormatRGB8Uint
+        304 => PixelFormat::Rgba8Sint as u16,           // MTLPixelFormatRGB8Sint
+        313 => PixelFormat::Rgba16Uint as u16,          // MTLPixelFormatRGB16Uint
+        314 => PixelFormat::Rgba16Sint as u16,          // MTLPixelFormatRGB16Sint
+        315 => PixelFormat::Rgba16Float as u16,         // MTLPixelFormatRGB16Float
+        323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
+        324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
+        325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
         _ => PixelFormat::None as u16,
     }
 }
@@ -8151,6 +8164,28 @@ mod tests {
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(80), 64), 256);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(115), 64), 512);
         assert_eq!(nm_v2_required_linear_bytes_per_row(nm_v2_map_mtl_pixel_format(30), 128), 256);
+
+        // Apple internal 4-channel padded GLES RGB formats (300..304 / 313..315 / 323..325):
+        assert_eq!(nm_v2_map_mtl_pixel_format(300), PixelFormat::Rgba8Unorm as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(301), PixelFormat::Rgba8UnormSrgb as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(302), PixelFormat::Rgba8Snorm as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(303), PixelFormat::Rgba8Uint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(304), PixelFormat::Rgba8Sint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(313), PixelFormat::Rgba16Uint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(314), PixelFormat::Rgba16Sint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(315), PixelFormat::Rgba16Float as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(323), PixelFormat::Rgba32Uint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(324), PixelFormat::Rgba32Sint as u16);
+        assert_eq!(nm_v2_map_mtl_pixel_format(325), PixelFormat::Rgba32Float as u16);
+        for fmt in 300..=304 {
+            assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt)), 4);
+        }
+        for fmt in 313..=315 {
+            assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt)), 8);
+        }
+        for fmt in 323..=325 {
+            assert_eq!(nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(fmt)), 16);
+        }
 
         // Aliased buffer-backed texture view (#179.4): exact VA + CPU ptr offset, zero extra BO!
         let mut parent_buf = NmV2ResourceInfo::default();
