@@ -25741,11 +25741,13 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 }
 // CRITICAL non-zero linear/IOSurface alignment SPIs: SkyLight/QuartzCore/CoreImage divide by
 // iosurfaceReadOnlyTextureAlignmentBytes (0 causes SIGFPE crash).
-// Report native 64B linear alignment so WebKit/CoreAnimation/CoreImage allocate zero-copy
-// 64B-aligned IOSurfaces (avoiding shadow BO async writeback races on small Safari layers);
-// pre-existing 16B/32B IOSurfaces remain transparently supported via nm_v2_plane_needs_shadow.
-- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 32; }
-- (NSUInteger)iosurfaceTextureAlignmentBytes { return 32; }
+// CoreVideo/CoreImage/IconFoundation/AppleMetalGLRenderer (GLDTextureRec::getIOSurfaceResource)
+// allocate and validate 16B-aligned IOSurfaces (e.g. 2028x1141 BGRA bpr=8112) and reject or
+// force read-only any IOSurface that fails either IOSurface alignment SPI. NativeAdrenoMetalV2
+// transparently routes non-64B-aligned IOSurfaces through #510 64B-pitched NMV2IoSurfaceShadowRoot
+// and keeps all 64B-aligned surfaces zero-copy. Keep non-IOSurface linear SPIs at 64B.
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 16; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 16; }
 - (NSUInteger)linearTextureAlignmentBytes { return 64; }
 - (NSUInteger)deviceLinearTextureAlignmentBytes { return 64; }
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 64; }
