@@ -1764,69 +1764,63 @@ static void nm_v2_configure_uke_ycbcr_shader_fallback(void) {
     if (nm_v2_boot_arg("nm-ycbcr-shader-fallback=0")) return;
     const char *env = getenv("CA_FORCE_YCBCR_SHADER_FALLBACK");
     if (env && strcmp(env, "0") == 0) return;
+
+    void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart");
+    if (!start) return;
+
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        setenv("CA_FORCE_YCBCR_SHADER_FALLBACK", "1", 0);
-        void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart");
-        if (!start) return;
+        // Keep CA_FORCE_YCBCR_SHADER_FALLBACK=0 because in 24A446 QuartzCore,
+        // 0x184556d0c checks the flag without checking w21 (isYCbCr), which forces
+        // non-YCbCr BGRA surfaces through the R8/RG8 shader split. Instead, redirect
+        // only the YCbCr-only fallthrough at 0x184556ba4 directly to 0x184556d14.
         const uintptr_t address = (uintptr_t)ptrauth_strip(start, ptrauth_key_function_pointer);
-        constexpr uintptr_t loopOffset = 0x1846dce88ULL - 0x1844eef74ULL;
-        if (address <= loopOffset) return;
-        const vm_address_t site = address - loopOffset;
-        uint32_t words[5]{};
+        constexpr uintptr_t guardOffset = 0x1846dce88ULL - 0x184556b98ULL;
+        if (address <= guardOffset) return;
+        const vm_address_t guardSite = address - guardOffset;
+        const vm_address_t patchSite = guardSite + 12u;
+        const vm_address_t targetSite = patchSite + 0x170u;
+
+        constexpr uint32_t expectedBranch = 0x1400005cu; // b 0x184556d14
+        uint32_t words[4]{};
+        uint32_t targetWords[2]{};
         vm_size_t bytes = 0;
-        if (vm_read_overwrite(mach_task_self(), site, sizeof(words), (vm_address_t)words, &bytes) != KERN_SUCCESS ||
+        if (vm_read_overwrite(mach_task_self(), guardSite, sizeof(words),
+                              (vm_address_t)words, &bytes) != KERN_SUCCESS ||
             bytes != sizeof(words)) {
             return;
         }
-        // Strict opcode/register guard matching 24A446 QuartzCore env-table init loop.
-        if (words[0] != 0x528024b8u ||
-            (words[1] & 0x9F00001Fu) != 0x90000019u ||
-            (words[2] & 0xFFC003FFu) != 0x91000339u ||
-            (words[3] & 0x9F00001Fu) != 0x90000014u ||
-            (words[4] & 0xFFC003FFu) != 0x91000294u) {
+        if (vm_read_overwrite(mach_task_self(), targetSite, sizeof(targetWords),
+                              (vm_address_t)targetWords, &bytes) != KERN_SUCCESS ||
+            bytes != sizeof(targetWords)) {
             return;
         }
-        auto decodeAdrpAdd = [](uintptr_t adrpPc, uint32_t adrpWord, uint32_t addWord) -> uintptr_t {
-            const uint64_t imm21 = (((uint64_t)(adrpWord >> 5) & 0x7FFFFULL) << 2) |
-                                   ((uint64_t)(adrpWord >> 29) & 0x3ULL);
-            const int64_t simm = (imm21 & 0x100000ULL)
-                ? (int64_t)(imm21 | ~0x1FFFFFULL)
-                : (int64_t)imm21;
-            const uintptr_t page = (adrpPc & ~0xFFFULL) + (uintptr_t)(simm * 4096LL);
-            const uintptr_t off = (uintptr_t)((addWord >> 10) & 0xFFFU);
-            return page + off;
-        };
-        const uintptr_t namesTable = decodeAdrpAdd((uintptr_t)site + 4u, words[1], words[2]);
-        const uintptr_t flagsTable = decodeAdrpAdd((uintptr_t)site + 12u, words[3], words[4]);
-        uintptr_t namePtr = 0;
-        vm_size_t ptrBytes = 0;
-        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(namesTable + 145u * sizeof(uintptr_t)),
-                              sizeof(namePtr), (vm_address_t)&namePtr, &ptrBytes) != KERN_SUCCESS ||
-            ptrBytes != sizeof(namePtr) || namePtr == 0) {
+        if (words[0] != 0xb94093e8u ||
+            words[1] != 0x2a350108u ||
+            words[2] != 0x37000b68u ||
+            (words[3] != 0xaa1a03e0u && words[3] != expectedBranch) ||
+            targetWords[0] != 0xb9407bf9u ||
+            targetWords[1] != 0x14000008u) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal Uke YCbCr: QuartzCore YCbCr guard rejected");
             return;
         }
-        char nameBuf[32]{};
-        vm_size_t strBytes = 0;
-        if (vm_read_overwrite(mach_task_self(), (vm_address_t)namePtr, 31,
-                              (vm_address_t)nameBuf, &strBytes) != KERN_SUCCESS ||
-            strBytes != 31 ||
-            strncmp(nameBuf, "CA_FORCE_YCBCR_SHADER_FALLBACK", 30) != 0 ||
-            nameBuf[30] != '\0') {
+        if (words[3] == expectedBranch) return;
+
+        const vm_address_t page = patchSite & ~(vm_address_t)(vm_page_size - 1);
+        if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal Uke YCbCr: cannot prepare private text page");
             return;
         }
-        uint8_t curFlag = 0;
-        vm_size_t flagBytes = 0;
-        const vm_address_t flagAddr = (vm_address_t)(flagsTable + 145u);
-        if (vm_read_overwrite(mach_task_self(), flagAddr, sizeof(curFlag),
-                              (vm_address_t)&curFlag, &flagBytes) != KERN_SUCCESS ||
-            flagBytes != sizeof(curFlag)) {
-            return;
-        }
-        if (curFlag != 0) return;
-        const uint8_t one = 1u;
-        if (vm_write(mach_task_self(), flagAddr, (vm_offset_t)&one, sizeof(one)) == KERN_SUCCESS) {
-            os_log(OS_LOG_DEFAULT, "NativeMetal Uke YCbCr: QuartzCore shader fallback enabled");
+        const kern_return_t write = vm_write(mach_task_self(), patchSite,
+                                             (vm_offset_t)&expectedBranch, sizeof(expectedBranch));
+        const kern_return_t protect = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                                                 VM_PROT_READ | VM_PROT_EXECUTE);
+        sys_icache_invalidate((void *)patchSite, sizeof(expectedBranch));
+        if (write == KERN_SUCCESS && protect == KERN_SUCCESS) {
+            os_log(OS_LOG_DEFAULT, "NativeMetal Uke YCbCr: QuartzCore YCbCr-only shader fallback enabled");
+        } else {
+            os_log_error(OS_LOG_DEFAULT, "NativeMetal Uke YCbCr: write=%d protect=%d", write, protect);
         }
     });
 }
