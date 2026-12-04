@@ -29,7 +29,7 @@ bool precompile_single_sample_enabled() {
 
 bool precompile_tier2_argbuf_enabled() {
     const char *env = std::getenv("NATIVE_METAL_TIER2_ARGBUF");
-    return (env && env[0] != '\0' && env[0] != '0');
+    return !(env && std::strcmp(env, "0") == 0);
 }
 
 bool read_file(const char *path, std::vector<uint8_t> &out) {
@@ -532,11 +532,11 @@ int main(int argc, char **argv) {
         if (fs_desc_set_1 && sit->second == NM_AIR_STAGE_FRAGMENT) {
             req_flags |= NM_AIR_FLAG_FS_DESC_SET_1;
         }
-        if (precompile_tier2_argbuf_enabled()) {
-            req_flags |= NM_AIR_FLAG_TIER2_ARGBUF;
-        }
         if (me.has_flags) {
             req_flags = me.flags & kPrecompileSemanticFlagsMask;
+        }
+        if (precompile_tier2_argbuf_enabled()) {
+            req_flags |= NM_AIR_FLAG_TIER2_ARGBUF;
         }
         if (precompile_single_sample_enabled()) {
             req_flags |= NM_AIR_FLAG_SINGLE_SAMPLE;

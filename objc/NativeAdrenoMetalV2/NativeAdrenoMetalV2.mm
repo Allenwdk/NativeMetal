@@ -30586,9 +30586,8 @@ static inline Class nm_v2_device_superclass(void) {
 - (NSUInteger)bufferRobustnessSupport { return 0; }
 - (NSUInteger)sparseTexturesSupport { return 0; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
-// Contract 7 honest reporting: -[NMV2Function newArgumentEncoderWithBufferIndex:] returns nil
-// and no MTLArgumentEncoder class is implemented yet, so advertise Tier 1 until complete.
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+// Tier-2 argument buffers (NMV2ArgumentEncoder + _tier2HeapsBound bindless heaps 2/3) are wired end-to-end.
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)supportsProgrammableSamplePositions { return NO; }
