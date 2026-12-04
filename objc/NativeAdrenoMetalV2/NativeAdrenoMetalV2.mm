@@ -14277,6 +14277,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_specializedBitcodeData = src->_specializedBitcodeData;
     fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
+    fn->_isRawBitcode = src->_isRawBitcode;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
@@ -28182,6 +28183,193 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
     if (outFailure) *outFailure = message;
     return message ? nil : metallib;
 }
+
+// Convert Apple OpenGL ES GLIR binary blob (from AppleMetalGLRenderer) into LLVM AIR bitcode
+// using Apple's system libGLVMPlugin + libLLVM in-process so air-to-nir can lower GLES shaders.
+static NSData *nm_v2_glir_to_air_bitcode(const void *glir,
+                                        MTLFunctionType functionType,
+                                        NSString **outEntryName,
+                                        NSString **outFailure) {
+    if (outEntryName) *outEntryName = @"#main";
+    if (!glir) {
+        if (outFailure) *outFailure = @"GLIR buffer is null";
+        return nil;
+    }
+    uint32_t payloadLen = 0;
+    memcpy(&payloadLen, glir, sizeof(payloadLen));
+    if (payloadLen < 8u || payloadLen > 16u * 1024u * 1024u) {
+        if (outFailure) {
+            *outFailure = [NSString stringWithFormat:@"invalid GLIR length=%u", payloadLen];
+        }
+        return nil;
+    }
+    const uint8_t *payload = (const uint8_t *)glir + 4u;
+    uint32_t ver = 0;
+    memcpy(&ver, payload, sizeof(ver));
+    if (ver > 4u && ver != 0x0b17c0deu) {
+        if (outFailure) {
+            *outFailure = [NSString stringWithFormat:@"unsupported GLIR version=0x%x", ver];
+        }
+        return nil;
+    }
+
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH]{};
+    CC_SHA256_CTX shaCtx{};
+    CC_SHA256_Init(&shaCtx);
+    const uint32_t ftypeU32 = (uint32_t)functionType;
+    CC_SHA256_Update(&shaCtx, &ftypeU32, sizeof(ftypeU32));
+    CC_SHA256_Update(&shaCtx, &payloadLen, sizeof(payloadLen));
+    CC_SHA256_Update(&shaCtx, payload, (CC_LONG)payloadLen);
+    CC_SHA256_Final(digest, &shaCtx);
+    char hexKey[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        snprintf(hexKey + i * 2, 3, "%02x", digest[i]);
+    }
+    NSString *cacheKey = [NSString stringWithUTF8String:hexKey];
+
+    static std::mutex sGlirLock;
+    static NSMutableDictionary<NSString *, NSArray *> *sGlirCache = nil;
+    if (cacheKey) {
+        std::lock_guard<std::mutex> guard(sGlirLock);
+        NSArray *cached = sGlirCache[cacheKey];
+        if (cached && cached.count == 2) {
+            if (outEntryName) *outEntryName = cached[1];
+            return cached[0];
+        }
+    }
+
+    using OglInitFn = void (*)(void);
+    using OglGenIrFn = void *(*)(void *, const void *, size_t);
+    using LlvmCtxCreateFn = void *(*)(void);
+    using LlvmCtxDisposeFn = void (*)(void *);
+    using LlvmDisposeModFn = void (*)(void *);
+    using LlvmWriteBcFn = void *(*)(void *);
+    using LlvmGetBufStartFn = const char *(*)(void *);
+    using LlvmGetBufSizeFn = size_t (*)(void *);
+    using LlvmDisposeBufFn = void (*)(void *);
+    using LlvmGetFirstFn = void *(*)(void *);
+    using LlvmGetNextFn = void *(*)(void *);
+    using LlvmIsDeclFn = int (*)(void *);
+    using LlvmGetNameFn = const char *(*)(void *);
+
+    static OglGenIrFn sGenIr = nullptr;
+    static LlvmCtxCreateFn sCtxCreate = nullptr;
+    static LlvmCtxDisposeFn sCtxDispose = nullptr;
+    static LlvmDisposeModFn sDisposeMod = nullptr;
+    static LlvmWriteBcFn sWriteBc = nullptr;
+    static LlvmGetBufStartFn sBufStart = nullptr;
+    static LlvmGetBufSizeFn sBufSize = nullptr;
+    static LlvmDisposeBufFn sDisposeBuf = nullptr;
+    static LlvmGetFirstFn sFirstFn = nullptr;
+    static LlvmGetNextFn sNextFn = nullptr;
+    static LlvmIsDeclFn sIsDecl = nullptr;
+    static LlvmGetNameFn sGetName = nullptr;
+    static dispatch_once_t sGlirOnce;
+    dispatch_once(&sGlirOnce, ^{
+        void *glvm = dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin32023.dylib", RTLD_NOW);
+        if (!glvm) {
+            glvm = dlopen("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib", RTLD_NOW);
+        }
+        void *llvm = dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",
+                            RTLD_NOW);
+        if (!llvm) {
+            llvm = dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Libraries/libLLVM.dylib", RTLD_NOW);
+        }
+        OglInitFn initFn = glvm ? (OglInitFn)dlsym(glvm, "oglCodeGenServiceInitialize") : nullptr;
+        OglGenIrFn genIr = glvm ? (OglGenIrFn)dlsym(glvm, "oglCodeGenServiceGenerateIR") : nullptr;
+        if (initFn) initFn();
+        sGenIr = genIr;
+        if (llvm) {
+            sCtxCreate = (LlvmCtxCreateFn)dlsym(llvm, "LLVMContextCreate");
+            sCtxDispose = (LlvmCtxDisposeFn)dlsym(llvm, "LLVMContextDispose");
+            sDisposeMod = (LlvmDisposeModFn)dlsym(llvm, "LLVMDisposeModule");
+            sWriteBc = (LlvmWriteBcFn)dlsym(llvm, "LLVMWriteBitcodeToMemoryBuffer");
+            sBufStart = (LlvmGetBufStartFn)dlsym(llvm, "LLVMGetBufferStart");
+            sBufSize = (LlvmGetBufSizeFn)dlsym(llvm, "LLVMGetBufferSize");
+            sDisposeBuf = (LlvmDisposeBufFn)dlsym(llvm, "LLVMDisposeMemoryBuffer");
+            sFirstFn = (LlvmGetFirstFn)dlsym(llvm, "LLVMGetFirstFunction");
+            sNextFn = (LlvmGetNextFn)dlsym(llvm, "LLVMGetNextFunction");
+            sIsDecl = (LlvmIsDeclFn)dlsym(llvm, "LLVMIsDeclaration");
+            sGetName = (LlvmGetNameFn)dlsym(llvm, "LLVMGetValueName");
+        }
+        nm_v2_diag_logf("GLIR init glvm=%p gen=%p llvm=%p write=%p",
+                        glvm, (void *)sGenIr, llvm, (void *)sWriteBc);
+    });
+
+    if (!sGenIr || !sCtxCreate || !sCtxDispose || !sDisposeMod ||
+        !sWriteBc || !sBufStart || !sBufSize || !sDisposeBuf) {
+        if (outFailure) *outFailure = @"GLIR compiler libraries (libGLVMPlugin/libLLVM) unavailable";
+        return nil;
+    }
+
+    __block NSData *bitcodeData = nil;
+    __block NSString *entryName = @"#main";
+    __block NSString *failure = nil;
+    {
+        std::lock_guard<std::mutex> guard(sGlirLock);
+        if (cacheKey) {
+            NSArray *cached = sGlirCache[cacheKey];
+            if (cached && cached.count == 2) {
+                if (outEntryName) *outEntryName = cached[1];
+                return cached[0];
+            }
+        }
+        nm_v2_on_large_stack(^{
+            void *ctx = sCtxCreate();
+            if (!ctx) {
+                failure = @"LLVMContextCreate failed";
+                return;
+            }
+            void *mod = sGenIr(ctx, payload, (size_t)payloadLen);
+            if (!mod) {
+                sCtxDispose(ctx);
+                failure = @"oglCodeGenServiceGenerateIR returned NULL";
+                return;
+            }
+            if (sFirstFn && sNextFn && sIsDecl && sGetName) {
+                NSString *firstDefined = nil;
+                NSString *preferred = nil;
+                for (void *fn = sFirstFn(mod); fn != nullptr; fn = sNextFn(fn)) {
+                    if (sIsDecl(fn)) continue;
+                    const char *raw = sGetName(fn);
+                    if (!raw || raw[0] == '\0') continue;
+                    NSString *ns = [NSString stringWithUTF8String:raw];
+                    if (!ns) continue;
+                    if (!firstDefined) firstDefined = ns;
+                    if ([ns isEqualToString:@"#main"] || [ns isEqualToString:@"__main"] ||
+                        [ns isEqualToString:@"main"]) {
+                        preferred = ns;
+                        break;
+                    }
+                }
+                if (preferred) entryName = preferred;
+                else if (firstDefined) entryName = firstDefined;
+            }
+            void *buf = sWriteBc(mod);
+            if (buf) {
+                const char *bytes = sBufStart(buf);
+                const size_t size = sBufSize(buf);
+                if (bytes && size > 0) {
+                    bitcodeData = [NSData dataWithBytes:bytes length:(NSUInteger)size];
+                }
+                sDisposeBuf(buf);
+            }
+            if (!bitcodeData || bitcodeData.length == 0) {
+                failure = @"LLVMWriteBitcodeToMemoryBuffer returned empty buffer";
+            }
+            sDisposeMod(mod);
+            sCtxDispose(ctx);
+        });
+        if (bitcodeData && cacheKey) {
+            if (!sGlirCache) sGlirCache = [[NSMutableDictionary alloc] init];
+            if (sGlirCache.count >= 128u) [sGlirCache removeAllObjects];
+            sGlirCache[cacheKey] = @[bitcodeData, entryName];
+        }
+    }
+    if (outEntryName) *outEntryName = entryName;
+    if (outFailure && !bitcodeData) *outFailure = failure;
+    return bitcodeData;
+}
 #endif
 
 - (id<MTLLibrary>)_nmV2WrapAppleLibrary:(id)mtlLib sourceName:(const char *)srcName error:(NSError **)error {
@@ -28995,6 +29183,84 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
     });
 }
 
+- (id<MTLFunction>)_nmV2NewFunctionWithGLIR:(const void *)glir
+                          inputsDescription:(id)inputsDescription
+                               functionType:(MTLFunctionType)functionType {
+    (void)inputsDescription;
+#if NM_V2_HAS_AIR_COMPILER
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev) return nil;
+
+    NSString *entryName = @"#main";
+    NSString *glirErr = nil;
+    NSData *airBitcode = nm_v2_glir_to_air_bitcode(glir, functionType, &entryName, &glirErr);
+    if (!airBitcode || airBitcode.length == 0) {
+        nm_v2_oslog_err("NativeMetal GLIR->AIR failed type=%lu err=%s",
+                        (unsigned long)functionType, glirErr.UTF8String ?: "unknown");
+        nm_v2_diag_logf("newFunctionWithGLIR failed type=%lu err=%s",
+                        (unsigned long)functionType, glirErr.UTF8String ?: "unknown");
+        return nil;
+    }
+
+    NMV2Function *fn = [[NMV2Function alloc] init];
+    fn->_device = (id<MTLDevice>)self;
+    fn->_name = entryName ?: @"#main";
+    fn->_functionType = functionType;
+    fn->_metallibData = airBitcode;
+    fn->_isRawBitcode = YES;
+    CC_SHA256(airBitcode.bytes, (CC_LONG)airBitcode.length, fn->_bitCodeHash);
+
+    BOOL deferred = NO;
+    NSError *compileErr = nil;
+    if (!nm_v2_compile_air_function_ex(st, fn, nil, nil, NO,
+                                       (functionType == MTLFunctionTypeFragment),
+                                       &deferred, &compileErr)) {
+        nm_v2_oslog_err("NativeMetal GLIR->IR3 failed type=%lu fn=%s err=%s",
+                        (unsigned long)functionType, fn->_name.UTF8String ?: "",
+                        compileErr.localizedDescription.UTF8String ?: "unknown");
+        nm_v2_diag_logf("newFunctionWithGLIR IR3 compile failed type=%lu fn=%s err=%s",
+                        (unsigned long)functionType, fn->_name.UTF8String ?: "",
+                        compileErr.localizedDescription.UTF8String ?: "unknown");
+        return nil;
+    }
+    return fn;
+#else
+    (void)glir;
+    (void)functionType;
+    return nil;
+#endif
+}
+
+- (id<MTLFunction>)newFunctionWithGLESIR:(void *)glir
+                       inputsDescription:(dispatch_data_t)inputsDescription
+                            functionType:(MTLFunctionType)functionType {
+    return [self _nmV2NewFunctionWithGLIR:glir inputsDescription:inputsDescription functionType:functionType];
+}
+
+- (id<MTLFunction>)newFunctionWithGLESIR:(void *)glir functionType:(MTLFunctionType)functionType {
+    return [self _nmV2NewFunctionWithGLIR:glir inputsDescription:nil functionType:functionType];
+}
+
+- (id<MTLFunction>)newFunctionWithGLIR:(void *)glir
+                      inputsDescription:(dispatch_data_t)inputsDescription
+                           functionType:(MTLFunctionType)functionType {
+    return [self _nmV2NewFunctionWithGLIR:glir inputsDescription:inputsDescription functionType:functionType];
+}
+
+- (id<MTLFunction>)newFunctionWithGLIR:(void *)glir functionType:(MTLFunctionType)functionType {
+    return [self _nmV2NewFunctionWithGLIR:glir inputsDescription:nil functionType:functionType];
+}
+
+- (id<MTLFunction>)newFunctionWithGLCoreIR:(void *)glir
+                         inputsDescription:(dispatch_data_t)inputsDescription
+                              functionType:(MTLFunctionType)functionType {
+    return [self _nmV2NewFunctionWithGLIR:glir inputsDescription:inputsDescription functionType:functionType];
+}
+
+- (id<MTLFunction>)newFunctionWithGLCoreIR:(void *)glir functionType:(MTLFunctionType)functionType {
+    return [self _nmV2NewFunctionWithGLIR:glir inputsDescription:nil functionType:functionType];
+}
+
 static const char *nm_v2_compiler_rev_str(void) {
 #if NM_V2_HAS_AIR_COMPILER
     const char *rev = nm_air_compiler_revision();
@@ -29017,6 +29283,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_specializedBitcodeData = src->_specializedBitcodeData;
     fn->_dependentLibraries = src->_dependentLibraries;
     fn->_isStitched = src->_isStitched;
+    fn->_isRawBitcode = src->_isRawBitcode;
     fn->_stitchData = src->_stitchData;
     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
