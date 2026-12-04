@@ -85,6 +85,8 @@ enum NmPrimitiveType {
     NM_PRIM_LINE_STRIP     = 2,
     NM_PRIM_TRIANGLE_LIST  = 3,
     NM_PRIM_TRIANGLE_STRIP = 4,
+    NM_PRIM_LINE_LOOP      = 5,
+    NM_PRIM_TRIANGLE_FAN   = 6,
 };
 
 enum NmCullMode {

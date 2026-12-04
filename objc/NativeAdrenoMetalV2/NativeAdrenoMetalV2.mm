@@ -863,12 +863,14 @@ static inline BOOL nm_v2_map_store_action(MTLStoreAction action, uint32_t *out) 
 }
 
 static inline BOOL nm_v2_map_prim_type(MTLPrimitiveType pt, uint32_t *out) {
-    switch (pt) {
+    switch ((NSUInteger)pt) {
         case MTLPrimitiveTypePoint:         *out = NM_PRIM_POINT_LIST; return YES;
         case MTLPrimitiveTypeLine:          *out = NM_PRIM_LINE_LIST; return YES;
         case MTLPrimitiveTypeLineStrip:     *out = NM_PRIM_LINE_STRIP; return YES;
         case MTLPrimitiveTypeTriangle:      *out = NM_PRIM_TRIANGLE_LIST; return YES;
         case MTLPrimitiveTypeTriangleStrip: *out = NM_PRIM_TRIANGLE_STRIP; return YES;
+        case 5u: /* GL_LINE_LOOP */         *out = NM_PRIM_LINE_LOOP; return YES;
+        case 6u: /* GL_TRIANGLE_FAN */      *out = NM_PRIM_TRIANGLE_FAN; return YES;
         default:                            return NO;
     }
 }
@@ -9911,7 +9913,13 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
 - (NSUInteger)colorSpaceConversionMatrix { return 0; }
-- (uint32_t)swizzleKey { return 0; }
+- (uint32_t)swizzleKey {
+    const MTLTextureSwizzleChannels s = [self swizzle];
+    return ((uint32_t)s.red & 0xFFu) |
+           (((uint32_t)s.green & 0xFFu) << 8u) |
+           (((uint32_t)s.blue & 0xFFu) << 16u) |
+           (((uint32_t)s.alpha & 0xFFu) << 24u);
+}
 - (NSInteger)writeAccessPattern { return 0; }
 - (IOSurfaceRef)_effectiveIoSurface {
     if (_iosurface) return _iosurface;
@@ -10182,6 +10190,10 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
             !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
             (!_desc || (!nm_v2_is_compressed_mtl_pixel_format(_desc.pixelFormat) && _desc.sampleCount <= 1)));
+}
+- (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+    (void)level;
+    (void)slice;
 }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
@@ -14946,6 +14958,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (BOOL)usesMeshShaderEmulation { return NO; }
 - (id)vertexDebugInstrumentationData { return nil; }
 - (id)fragmentDebugInstrumentationData { return nil; }
+- (id)newVertexShaderDebugInfo { return nil; }
+- (id)newFragmentShaderDebugInfo { return nil; }
 - (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function {
     return [self functionHandleWithFunction:function stage:MTLRenderStageVertex];
 }
@@ -22905,6 +22919,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
 - (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setAlphaTestReferenceValue:(float)value { (void)value; }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setColorResolveTexture:(id<MTLTexture>)texture
                          slice:(NSUInteger)slice
                     depthPlane:(NSUInteger)depthPlane
@@ -25000,6 +25016,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setStencilCleared {}
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
 - (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
+- (void)setAlphaTestReferenceValue:(float)value { (void)value; }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setColorResolveTexture:(id<MTLTexture>)texture
                          slice:(NSUInteger)slice
                     depthPlane:(NSUInteger)depthPlane
@@ -25688,7 +25706,7 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
     return [self supportsTextureSampleCount:sampleCount];
 }
 - (BOOL)supportsPrimitiveType:(MTLPrimitiveType)primitiveType {
-    return (primitiveType <= MTLPrimitiveTypeTriangleStrip);
+    return ((NSUInteger)primitiveType <= 6u);
 }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint {
     (void)samplingPoint;
@@ -25751,6 +25769,13 @@ typedef struct { uint64_t words[2]; } NMV2TextureLayoutWatermark;
 // Explicit A740 hardware limits & honest capabilities (Contract 7).
 - (NSUInteger)maxColorAttachments { return 8; }
 - (NSUInteger)maxFramebufferStorageBits { return 512; }
+- (BOOL)mapShaderSampleBufferWithBuffer:(id)buffer capacity:(NSUInteger)capacity size:(NSUInteger)size {
+    (void)buffer;
+    (void)capacity;
+    (void)size;
+    return NO;
+}
+- (void)unmapShaderSampleBuffer {}
 - (NSUInteger)maxVertexBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxFragmentBuffers { return kNMV2MaxComputeBufferSlots; }
 - (NSUInteger)maxComputeBuffers { return kNMV2MaxComputeBufferSlots; }

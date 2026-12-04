@@ -424,6 +424,10 @@ enum pc_di_primtype map_prim_type(uint32_t pt, bool &valid) {
             return DI_PT_TRILIST;
         case NM_PRIM_TRIANGLE_STRIP:
             return DI_PT_TRISTRIP;
+        case NM_PRIM_LINE_LOOP:
+            return DI_PT_LINELOOP;
+        case NM_PRIM_TRIANGLE_FAN:
+            return DI_PT_TRIFAN;
         default:
             valid = false;
             return DI_PT_NONE;
@@ -2700,7 +2704,9 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
 
     for (uint32_t i = 0; i < count; ++i) {
         const auto &pl = pls[i];
-        if (pl.viewport_index >= 16u || pl.width <= 0.0f || pl.height <= 0.0f ||
+        if (pl.viewport_index >= 16u || !std::isfinite(pl.origin_x) || !std::isfinite(pl.origin_y) ||
+            !std::isfinite(pl.width) || !std::isfinite(pl.height) ||
+            pl.width <= 0.0f || pl.height == 0.0f ||
             pl.scissor_w == 0u || pl.scissor_h == 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }

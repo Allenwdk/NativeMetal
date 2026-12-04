@@ -84,6 +84,8 @@ pub enum PrimitiveType {
     LineStrip = 2,
     TriangleList = 3,
     TriangleStrip = 4,
+    LineLoop = 5,
+    TriangleFan = 6,
 }
 
 #[repr(u32)]

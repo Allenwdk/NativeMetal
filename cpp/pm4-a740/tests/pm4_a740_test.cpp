@@ -12441,6 +12441,36 @@ int main(int argc, char **argv) {
         }
         std::printf("PASS: separate depth (UBWC4 D32F) + separate stencil (TILE6_3 S8) GMEM & SYSMEM PM4\n");
     }
+
+    // GLES draw-path support: negative viewport.height (offscreen Y-flip) + TriangleFan / LineLoop.
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+        assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.begin_pass(1, true) == NM_EMIT_OK);
+        NmViewportScissorPayload vp{};
+        vp.origin_x = 0.0f;
+        vp.origin_y = 720.0f;
+        vp.width = 1280.0f;
+        vp.height = -720.0f;
+        vp.znear = 0.0f;
+        vp.zfar = 1.0f;
+        vp.scissor_w = 1280u;
+        vp.scissor_h = 720u;
+        vp.viewport_count = 1u;
+        assert(nm::pm4::emit_viewports_scissors_state(w, &vp, 1u, 1280u, 720u) == NM_EMIT_OK);
+        assert(nm::pm4::emit_draw_primitives(w, NM_PRIM_TRIANGLE_FAN, 0u, 4u, 1u, 0u) == NM_EMIT_OK);
+        assert(nm::pm4::emit_draw_primitives(w, NM_PRIM_LINE_LOOP, 0u, 4u, 1u, 0u) == NM_EMIT_OK);
+        assert(w.end_pass(1) == NM_EMIT_OK);
+
+        // Zero or non-finite height must still fail.
+        nm::pm4::IbWriter bad_w(nm::pm4::IbLimits{});
+        assert(bad_w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(bad_w.begin_pass(1, true) == NM_EMIT_OK);
+        vp.height = 0.0f;
+        assert(nm::pm4::emit_viewports_scissors_state(bad_w, &vp, 1u, 1280u, 720u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        vp.height = std::numeric_limits<float>::quiet_NaN();
+        assert(nm::pm4::emit_viewports_scissors_state(bad_w, &vp, 1u, 1280u, 720u) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;
 }
