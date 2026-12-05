@@ -698,6 +698,22 @@ typedef struct NmV2RenderPipelineExt2 {
     uint32_t reserved1;
 } NmV2RenderPipelineExt2;
 
+typedef struct NmV2VisibilityPassDesc {
+    uint64_t buffer_id;
+    uint32_t buffer_gen;
+    uint16_t buffer_kind;
+    uint16_t buffer_flags;
+    uint32_t visibility_result_type; /* NmVisibilityResultType: 0=Reset, 1=Accumulate */
+    uint32_t reserved;
+    uint64_t scratch_id;
+    uint32_t scratch_gen;
+    uint16_t scratch_kind;
+    uint16_t scratch_flags;
+    uint64_t scratch_va;
+    uint32_t scratch_bytes;
+    uint32_t scratch_reserved;
+} NmV2VisibilityPassDesc;
+
 int32_t nm_v2_batch_begin_render_pass_mrt_ex(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
                                              const NmV2RenderAttachmentDesc *resolves_8,
                                              uint32_t resolve_mask,
@@ -707,6 +723,13 @@ int32_t nm_v2_batch_begin_render_pass_mrt_ex2(NmV2CommandBatch *batch, const NmV
                                               uint32_t resolve_mask,
                                               uint32_t render_array_length,
                                               const NmV2RenderAttachmentDesc *separate_stencil);
+int32_t nm_v2_batch_begin_render_pass_mrt_ex3(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+                                              const NmV2RenderAttachmentDesc *resolves_8,
+                                              uint32_t resolve_mask,
+                                              uint32_t render_array_length,
+                                              const NmV2RenderAttachmentDesc *separate_stencil,
+                                              const NmV2VisibilityPassDesc *visibility);
+int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
                                                    const NmV2RenderPipelineDesc *desc,
                                                    const NmV2RenderPipelineMrtExt *mrt_ext,
