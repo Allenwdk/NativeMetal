@@ -345,6 +345,7 @@ fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
 }
 
 const PM4_RING_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 const PM4_RING_INITIAL_BYTES_CLIENT: usize = 256 * 1024;
 const PM4_RING_MAX_SUBMIT_BYTES: usize = 2 * 1024 * 1024;
 const PM4_RING_MIN_FREE_IOVA: u64 = 16 * 1024 * 1024;
@@ -2883,7 +2884,19 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         };
         let want_gpu_ro =
             is_imported && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
-        let writeback = u32::from(!is_imported && self.owned_is_coherent());
+        // Opt-in WB inner-shareable IO coherence for non-IOSurface RW host imports
+        // (`newBufferWithBytesNoCopy:` on ordinary VM_WIMG_DEFAULT user RAM, e.g. llama.cpp /
+        // Geekbench compute buffers). External IOSurfaces keep writeback=0,shareability=2 so
+        // WindowServer and DPU scanout maintenance remain completely unchanged.
+        static ENABLE_COHERENT_RW_IMPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let coherent_rw_imports = *ENABLE_COHERENT_RW_IMPORTS
+            .get_or_init(|| std::env::var("NM_V2_ENABLE_COHERENT_RW_IMPORTS").as_deref() == Ok("1"));
+        let want_rw_coherent_import = coherent_rw_imports && is_imported
+            && req.kind == native_metal_schema::ResourceKind::Buffer as u16
+            && self.device_info().chip_id != ADRENO732_CHIP_ID
+            && !want_gpu_ro
+            && self.owned_is_coherent();
+        let writeback = u32::from((!is_imported && self.owned_is_coherent()) || want_rw_coherent_import);
         let shareability = if writeback != 0 {
             map_perm::SHARE_INNER
         } else {
@@ -2907,7 +2920,23 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let mut map_res = self
             .transport
             .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+        let mut effective_rw_coherent_import = want_rw_coherent_import && map_res.is_ok();
         if matches!(
+            map_res,
+            Err(XnuAdrenoError::IoKitError {
+                method: method::BO_MAP,
+                status: K_IORETURN_BAD_ARGUMENT,
+            })
+        ) && want_rw_coherent_import
+        {
+            // Fallback to explicit non-coherent maintenance if pages are uncached/pool/aliased.
+            effective_rw_coherent_import = false;
+            map_req.writeback = 0;
+            map_req.shareability = map_perm::SHARE_OUTER;
+            map_res = self
+                .transport
+                .call_tunnel(method::BO_MAP, as_bytes(&map_req), as_bytes_mut(&mut map_rep));
+        } else if matches!(
             map_res,
             Err(XnuAdrenoError::IoKitError {
                 method: method::BO_MAP,
@@ -2959,6 +2988,15 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                     map_perm::READ,
                 )
             }
+        } else if effective_rw_coherent_import {
+            (
+                CoherencyMode::OwnedCoherent,
+                (vis_flags
+                    & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                        | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU))
+                    | visibility_flags::EXTERNAL_SHARED,
+                map_perm::READ | map_perm::WRITE,
+            )
         } else if is_imported {
             (coherency, vis_flags, map_perm::READ | map_perm::WRITE)
         } else {

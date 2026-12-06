@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <map>
 #include <new>
@@ -289,9 +290,24 @@ bool fsync_fd(int fd) {
     return ::fsync(fd) == 0;
 }
 
+bool is_metal_sandbox_cache_dir(const char *cache_dir) {
+    return cache_dir && std::strstr(cache_dir, "/com.apple.metal/") != nullptr;
+}
+
+uint64_t key_prefix_u64(const NmAirCacheKey &key) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(key.bytes[i]) << (i * 8);
+    }
+    return v;
+}
+
 std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
     std::string dir(cache_dir);
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    if (is_metal_sandbox_cache_dir(cache_dir)) {
+        return dir;
+    }
     dir.push_back('/');
     dir.append(key.hex, 2);
     dir.push_back('/');
@@ -301,6 +317,13 @@ std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
 
 std::string cache_entry_path(const char *cache_dir, const NmAirCacheKey &key) {
     std::string p = cache_subdir_path(cache_dir, key);
+    if (is_metal_sandbox_cache_dir(cache_dir)) {
+        char fname[64];
+        std::snprintf(fname, sizeof(fname), "/functions%llu.data",
+                      static_cast<unsigned long long>(key_prefix_u64(key)));
+        p.append(fname);
+        return p;
+    }
     p.push_back('/');
     p.append(key.hex, 64);
     p.append(".nmir3");
@@ -888,21 +911,36 @@ void nm_air_cache_entry_free(NmAirCacheEntry *entry) {
     delete entry;
 }
 
-static NmAirCacheStatus publish_at(int dir, const std::string &prefix, const NmAirCacheEntry &entry) {
+static NmAirCacheStatus publish_at(int dir, const std::string &prefix,
+                                         const NmAirCacheEntry &entry,
+                                         const std::string &sandbox_path = {}) {
+    const bool metal_sandbox = !sandbox_path.empty();
     const NmAirCacheKey &key = entry.key;
-    const std::string final_path = prefix + std::string(key.hex, 64) + ".nmir3";
+    const std::string final_path = metal_sandbox ? sandbox_path : prefix + std::string(key.hex, 64) + ".nmir3";
     char suffix[64];
     std::snprintf(suffix, sizeof(suffix), ".%ld.%llu.tmp",
                   static_cast<long>(::getpid()),
                   static_cast<unsigned long long>(g_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
-    const std::string tmp_path = prefix + "." + std::string(key.hex, 16) + suffix;
+    const std::string tmp_path = metal_sandbox ? final_path + ".tmp" : prefix + "." + std::string(key.hex, 16) + suffix;
 
-    const int fd = ::openat(dir, tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd = ::openat(dir, tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0 && metal_sandbox && errno == EEXIST) {
+        struct stat st_tmp{};
+        if (::fstatat(dir, tmp_path.c_str(), &st_tmp, AT_SYMLINK_NOFOLLOW) == 0 &&
+            ::time(nullptr) - st_tmp.st_mtime > 30) {
+            (void)::unlinkat(dir, tmp_path.c_str(), 0);
+            fd = ::openat(dir, tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        } else {
+            return NM_AIR_CACHE_HIT;
+        }
+    }
     if (fd < 0) return NM_AIR_CACHE_ERR_IO;
     // Ensure shared system cache entries written by _windowserver remain world-readable even under umask 0077.
-    struct stat fstb{};
-    if (::fstat(fd, &fstb) == 0 && (fstb.st_mode & 0444) != 0444) {
-        (void)::fchmod(fd, 0644);
+    if (!metal_sandbox) {
+        struct stat fstb{};
+        if (::fstat(fd, &fstb) == 0 && (fstb.st_mode & 0444) != 0444) {
+            (void)::fchmod(fd, 0644);
+        }
     }
 
     const bool wrote = write_all(fd, entry.bytes.data(), entry.bytes.size());
@@ -1172,8 +1210,10 @@ static NmAirCacheStatus load_cache(const char *cache_dir, uint32_t chip_id,
 NmAirCacheStatus nm_air_cache_publish(const char *cache_dir, const NmAirCacheEntry *entry) try {
     if (!cache_dir || !cache_dir[0] || !entry) return NM_AIR_CACHE_ERR_INVALID;
     const std::string sub = cache_subdir_path(cache_dir, entry->key);
-    if (!mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
-    const auto status = publish_at(AT_FDCWD, sub + "/", *entry);
+    const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
+    if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+    const auto status = publish_at(AT_FDCWD, sub + "/", *entry,
+                                   metal_sandbox ? cache_entry_path(cache_dir, entry->key) : std::string{});
     if (status == NM_AIR_CACHE_STORED) {
         const int dfd = ::open(sub.c_str(), O_RDONLY | O_CLOEXEC);
         if (dfd >= 0) {

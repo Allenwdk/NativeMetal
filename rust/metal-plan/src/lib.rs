@@ -1509,6 +1509,8 @@ mod tests {
                     needs_load,
                     needs_store: true,
                     is_color,
+                    skip_stencil_plane: false,
+                    stencil_plane_only: false,
                 }],
                 &[],
                 desc.width,

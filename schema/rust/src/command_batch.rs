@@ -261,15 +261,15 @@ pub mod depth_bias_flags {
     pub const VP_XFORM_DISABLE: u32 = 1 << 7;
 }
 
+/// Flag bits for `NmViewportScissorPayload::flags`.
+pub mod viewport_flags {
+    pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 0;
+}
+
 /// Inline flag bits for `CommandOpcode::BeginPass` (`inline_args[2]`).
 pub mod begin_pass_flags {
     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
     pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
-}
-
-/// Flag bits for `NmViewportScissorPayload::flags`.
-pub mod viewport_flags {
-    pub const DEPTH_CLIP_NEG1_TO_1: u32 = 1 << 0;
 }
 
 /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
@@ -283,6 +283,7 @@ pub mod linkage_flags {
     pub const DUAL_SRC_BLEND: u32 = 1 << 6;
     pub const FORCE_LATE_Z: u32 = 1 << 7;
     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
+    pub const FS_HAS_KILL: u32 = 1 << 9;
 }
 
 /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).

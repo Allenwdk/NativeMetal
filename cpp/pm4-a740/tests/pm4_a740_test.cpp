@@ -7983,7 +7983,10 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
         return -1;
     };
 
-    for (const uint32_t chip_id : {NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+    const char *disable_fast_sync = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+    for (const uint32_t chip_id : {NM_ADRENO732_CHIP_ID, NM_ADRENO740_CHIP_ID, NM_ADRENO750_CHIP_ID}) {
+        const bool fast_sync = chip_id != NM_ADRENO732_CHIP_ID &&
+            !(disable_fast_sync && disable_fast_sync[0] != '\0' && disable_fast_sync[0] != '0');
         const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
         nm::pm4::IbLimits lim{};
         lim.emit_ib1_preamble = false;
@@ -8013,9 +8016,14 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw) : (uche_cl < 0));
             assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
             assert(wfi1 == wmw + 1);
-            assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
-            assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
-            assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            if (fast_sync) {
+                assert(ccu_ic > ccu_cc && ccu_id > ccu_cd && uche_inv > res_cl);
+                assert(wmw > ccu_ic && wmw > ccu_id && wmw > uche_inv && wfi2 < 0);
+            } else {
+                assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
+                assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
+                assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            }
         }
 
         // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> WMW -> WFI#1 -> inv -> WFI#2.
@@ -8032,7 +8040,11 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
             const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            if (fast_sync) {
+                assert(uche_inv >= 0 && wmw > uche_inv && wfi2 < 0);
+            } else {
+                assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            }
         }
 
         // 3. FB-fetch barrier: cleans -> WMW -> WFI#1 -> inv -> WFI#2 (2 WFIs even on A750).
@@ -14076,6 +14088,136 @@ int main(int argc, char **argv) {
         assert(bres2.word_count == bres.word_count);
         nm_pm4_a740_release_borrowed();
         std::printf("PASS: R16 zero-copy borrowed PM4 TLS emit + reentrancy guard\n");
+    }
+
+    // GLES TriangleFan / LineLoop + OpenGL [-1, 1] Z-clip + setViewportTransformEnabled:NO register checks.
+    {
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+        assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.begin_pass(1, true) == NM_EMIT_OK);
+        assert(nm::pm4::emit_draw_primitives(w, NM_PRIM_TRIANGLE_FAN, 0u, 4u, 1u, 0u) == NM_EMIT_OK);
+        assert(nm::pm4::emit_draw_primitives(w, NM_PRIM_LINE_LOOP, 0u, 4u, 1u, 0u) == NM_EMIT_OK);
+        assert(w.end_pass(1) == NM_EMIT_OK);
+    }
+    {
+        auto find_last_reg = [](const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) -> bool {
+            return ::last_reg_value(words, reg, out);
+        };
+        const uint32_t reg_zoff = GRAS_CL_VIEWPORT_ZOFFSET(A7XX, 0u, .gras_cl_viewport_zoffset = 0.0f).reg;
+        const uint32_t reg_zscale = GRAS_CL_VIEWPORT_ZSCALE(A7XX, 0u, .gras_cl_viewport_zscale = 0.0f).reg;
+        const uint32_t reg_cl = GRAS_CL_CNTL(A7XX, .z_clamp_enable = true).reg;
+        const uint32_t bit_zero_gb_scale_z = static_cast<uint32_t>(GRAS_CL_CNTL(A7XX, .zero_gb_scale_z = true).value);
+        const uint32_t bits_vp_xform_dis =
+            static_cast<uint32_t>(GRAS_CL_CNTL(A7XX, .clip_disable = true, .znear_clip_disable = true,
+                                               .zfar_clip_disable = true, .vp_xform_disable = true,
+                                               .persp_division_disable = true).value);
+        const uint32_t bit_z_clamp = static_cast<uint32_t>(GRAS_CL_CNTL(A7XX, .z_clamp_enable = true).value);
+
+        // 1. Default Metal viewport (flags=0) -> zscale=1.0, zoffset=0.0; NEG1_TO_1 -> zscale=0.5, zoffset=0.5.
+        NmViewportScissorPayload vp{};
+        vp.width = 640.0f;
+        vp.height = 480.0f;
+        vp.znear = 0.0f;
+        vp.zfar = 1.0f;
+        vp.scissor_w = 640u;
+        vp.scissor_h = 480u;
+        vp.viewport_count = 1u;
+        {
+            nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.begin_pass(1, true) == NM_EMIT_OK);
+            assert(nm::pm4::emit_viewports_scissors_state(w, &vp, 1u, 640u, 480u) == NM_EMIT_OK);
+            assert(w.end_pass(1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out{};
+            assert(w.finish(out) == NM_EMIT_OK);
+            uint32_t zscale_metal = 0, zoff_metal = 0;
+            assert(find_last_reg(out.words, reg_zscale, &zscale_metal));
+            assert(find_last_reg(out.words, reg_zoff, &zoff_metal));
+            float f_zscale = 0.0f, f_zoff = 0.0f;
+            std::memcpy(&f_zscale, &zscale_metal, 4);
+            std::memcpy(&f_zoff, &zoff_metal, 4);
+            assert(f_zscale == 1.0f && f_zoff == 0.0f);
+        }
+        {
+            nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.begin_pass(1, true) == NM_EMIT_OK);
+            vp.flags = NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1;
+            assert(nm::pm4::emit_viewports_scissors_state(w, &vp, 1u, 640u, 480u) == NM_EMIT_OK);
+            assert(w.end_pass(1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out{};
+            assert(w.finish(out) == NM_EMIT_OK);
+            uint32_t zscale_gl = 0, zoff_gl = 0;
+            assert(find_last_reg(out.words, reg_zscale, &zscale_gl));
+            assert(find_last_reg(out.words, reg_zoff, &zoff_gl));
+            float f_zscale = 0.0f, f_zoff = 0.0f;
+            std::memcpy(&f_zscale, &zscale_gl, 4);
+            std::memcpy(&f_zoff, &zoff_gl, 4);
+            assert(f_zscale == 0.5f && f_zoff == 0.5f);
+        }
+
+        // 2. Depth-bias inline clip flags: NEG1_TO_1 clears ZERO_GB_SCALE_Z; VP_XFORM_DISABLE sets bypass bits.
+        {
+            nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.begin_pass(1, true) == NM_EMIT_OK);
+            assert(nm::pm4::emit_depth_bias_state(
+                       w, 0.0f, 0.0f, 0.0f, 0u,
+                       NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE | NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1,
+                       NM_CULL_NONE, true) == NM_EMIT_OK);
+            assert(w.end_pass(1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out{};
+            assert(w.finish(out) == NM_EMIT_OK);
+            uint32_t cl_val = 0;
+            assert(find_last_reg(out.words, reg_cl, &cl_val));
+            assert((cl_val & bit_zero_gb_scale_z) == 0u);
+            assert((cl_val & bit_z_clamp) != 0u);
+            assert((cl_val & bits_vp_xform_dis) == 0u);
+        }
+        {
+            nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.begin_pass(1, true) == NM_EMIT_OK);
+            assert(nm::pm4::emit_depth_bias_state(
+                       w, 0.0f, 0.0f, 0.0f, 0u,
+                       NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE | NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE,
+                       NM_CULL_NONE, true) == NM_EMIT_OK);
+            assert(w.end_pass(1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out{};
+            assert(w.finish(out) == NM_EMIT_OK);
+            uint32_t cl_val = 0;
+            assert(find_last_reg(out.words, reg_cl, &cl_val));
+            assert((cl_val & bits_vp_xform_dis) == bits_vp_xform_dis);
+            assert((cl_val & bit_z_clamp) == 0u);
+            assert((cl_val & bit_zero_gb_scale_z) == bit_zero_gb_scale_z);
+        }
+
+        // 3. Pipeline ext2 flag NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1 clears ZERO_GB_SCALE_Z.
+        {
+            nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            assert(w.begin_pass(1, true) == NM_EMIT_OK);
+            NmRenderPipelinePayload pso{};
+            pso.vs_va = 0x160000000ULL;
+            pso.fs_va = 0x160010000ULL;
+            pso.vs_instrlen = 1;
+            pso.fs_instrlen = 1;
+            pso.vs_full_regs = 1;
+            pso.fs_full_regs = 1;
+            pso.color_write_mask = 0xFu;
+            pso.sample_count = 1u;
+            pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            NmRenderPipelineExt2Payload ext2{};
+            ext2.ext2_flags = NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1;
+            assert(nm::pm4::emit_render_pipeline_state(w, pso, nullptr, nullptr, &ext2) == NM_EMIT_OK);
+            assert(w.end_pass(1) == NM_EMIT_OK);
+            nm::pm4::SegmentedBatch out{};
+            assert(w.finish(out) == NM_EMIT_OK);
+            uint32_t cl_val = 0;
+            assert(find_last_reg(out.words, reg_cl, &cl_val));
+            assert((cl_val & bit_zero_gb_scale_z) == 0u);
+        }
+        std::printf("PASS: GLES LineLoop/TriangleFan + OpenGL [-1,1] Z-clip + vp_xform_disable PM4\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     test_mobile_etc2_and_astc_descriptors_and_blits();
