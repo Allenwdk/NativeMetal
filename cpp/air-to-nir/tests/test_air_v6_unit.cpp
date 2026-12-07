@@ -1695,8 +1695,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v33 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v34-a750r3-up66-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v34 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -4780,6 +4780,106 @@ bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
     return true;
 }
 
+// 24. macOS 27.3 QuartzCore regression: a Fragment shader that eagerly promotes >252 vec4s of UBO
+// constants (like fixed_frag_lph_cpf reaching constlen_vec4s=512) must fall back to key.safe_constlen=1
+// so combined VS+FS constlen stays within A7xx max_const_pipeline (512 vec4s) and nm_air_link_vs_fs succeeds.
+bool test_v24_macos_safe_constlen_vs_fs_linkage(struct ir3_compiler *ir3) {
+    auto build_const_sum_shader = [](AirStage stage, const char *name, uint32_t num_consts) {
+        ModBuilder mb;
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tf4 = mb.t_vec(tf32, 4);
+        const uint32_t tp_c_f32 = mb.t_ptr(tf32, 2); // constant addrspace(2)
+        if (stage == AirStage::Vertex) {
+            const uint32_t tp_c_f4 = mb.t_ptr(tf4, 2);
+            const uint32_t fty = mb.t_fn(tf4, {tp_c_f4});
+            const uint32_t fidx = mb.add_func(name, fty, false);
+            mb.begin_func_body(fidx, 1);
+            const auto &args = mb.mod.functions[fidx].arg_value_ids;
+            AirInst ld4{}; ld4.kind = InstKind::Load; ld4.type_id = tf4; ld4.operands = {args[0]};
+            const uint32_t v4 = mb.emit(fidx, 0, ld4);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {v4};
+            mb.emit(fidx, 0, ret, false);
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Vertex;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = name;
+            ep.inputs = {make_buf_arg(0, 0, 2, 64u, 16u)};
+            AirOutputMeta out0{}; out0.kind = AirOutputKind::Position;
+            ep.outputs = {out0};
+            return std::make_pair(std::move(mb.mod), std::move(ep));
+        }
+        const uint32_t fty = mb.t_fn(tf32, {tp_c_f32});
+        const uint32_t fidx = mb.add_func(name, fty, false);
+        std::vector<uint32_t> ci_ids(num_consts), kf_ids(num_consts);
+        for (uint32_t i = 0; i < num_consts; ++i) {
+            ci_ids[i] = mb.add_const_int(ti32, i);
+            kf_ids[i] = mb.add_const_float(tf32, 1.000123f + static_cast<float>(i) * 0.00137f);
+        }
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        uint32_t acc = 0;
+        for (uint32_t i = 0; i < num_consts; ++i) {
+            AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = tp_c_f32; gp.aux_type_id = tf32;
+            gp.operands = {args[0], ci_ids[i]};
+            const uint32_t ptr = mb.emit(fidx, 0, gp);
+            AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {ptr};
+            const uint32_t v = mb.emit(fidx, 0, ld);
+            // Distinct non-trivial float constant per slot so IR3 populates the constant file
+            // (mirrors large QuartzCore color-profile LUT/matrix shaders like fixed_frag_lph_cpf).
+            AirInst mul{}; mul.kind = InstKind::BinOp; mul.opcode = 4; // FMul
+            mul.type_id = tf32; mul.operands = {v, kf_ids[i]};
+            const uint32_t prod = mb.emit(fidx, 0, mul);
+            if (i == 0) {
+                acc = prod;
+            } else {
+                AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; // FAdd
+                add.type_id = tf32; add.operands = {acc, prod};
+                acc = mb.emit(fidx, 0, add);
+            }
+        }
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf32; ret.operands = {acc};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = name;
+        ep.inputs = {make_buf_arg(0, 0, 2, num_consts * 4u, 4u)};
+        AirOutputMeta out0{}; out0.kind = AirOutputKind::RenderTarget; out0.rt_index = 0;
+        ep.outputs = {out0};
+        return std::make_pair(std::move(mb.mod), std::move(ep));
+    };
+
+    auto [vs_mod, vs_ep] = build_const_sum_shader(AirStage::Vertex, "safe_cl_vs", 16u);
+    auto [fs_mod, fs_ep] = build_const_sum_shader(AirStage::Fragment, "safe_cl_fs", 1400u);
+
+    LoweringOptions opts;
+    opts.allow_fp16 = true;
+    LoweringResult vs = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_732, vs_mod, vs_ep, opts);
+    LoweringResult fs = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_732, fs_mod, fs_ep, opts);
+    if (vs.status != NM_AIR_OK || fs.status != NM_AIR_OK) {
+        std::fprintf(stderr, "[FAIL] v24 safe_constlen compile failed: vs=%d (%s) fs=%d (%s)\n",
+                     (int)vs.status, vs.error_detail.c_str(), (int)fs.status, fs.error_detail.c_str());
+        return false;
+    }
+    if (fs.reflection.constlen_vec4s > 252u) {
+        std::fprintf(stderr, "[FAIL] v24 safe_constlen did not trim FS constlen_vec4s=%u (>252)\n",
+                     fs.reflection.constlen_vec4s);
+        return false;
+    }
+    NmAirVsFsLinkage link{};
+    const NmAirStatus lst = nm_air_link_vs_fs(&vs.reflection, &fs.reflection, &link);
+    if (lst != NM_AIR_OK) {
+        std::fprintf(stderr, "[FAIL] v24 safe_constlen nm_air_link_vs_fs failed: status=%d (vs_cl=%u fs_cl=%u)\n",
+                     (int)lst, vs.reflection.constlen_vec4s, fs.reflection.constlen_vec4s);
+        return false;
+    }
+    std::printf("[PASS] v24 macos_safe_constlen_vs_fs_linkage: vs_cl=%u fs_cl=%u linked OK (<=512)\n",
+                vs.reflection.constlen_vec4s, fs.reflection.constlen_vec4s);
+    return true;
+}
+
 #endif
 
 } // namespace
@@ -5491,6 +5591,7 @@ int main() {
     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
     if (!test_ycbcr_convert_air_compile()) ++failures;
     if (!test_air_mad_intrinsics(ir3)) ++failures;
+    if (!test_v24_macos_safe_constlen_vs_fs_linkage(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

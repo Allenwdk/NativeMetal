@@ -898,6 +898,19 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    // Mirror Mesa/Turnip ir3_trim_constlen(): cap per-stage VS/FS constlen <= 252 vec4s
+    // via key.safe_constlen=1 so combined eff_vs_cl + eff_fs_cl never exceeds A7xx 512 vec4s
+    // (fixes macOS 27.3 QuartzCore fixed_vert_lph_gen + fixed_frag_lph_cpf status=-13).
+    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
+        v->constlen > 252u && !key.safe_constlen) {
+        key.safe_constlen = 1;
+        struct ir3_shader_variant *v_safe_cl =
+            ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
+        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {
+            v = v_safe_cl;
+        }
+    }
+
     const uint32_t branchstack = ir3_shader_branchstack_hw(v);
     if (branchstack > NM_AIR_MAX_BRANCHSTACK || (branchstack & 1u)) {
         ir3_shader_destroy(shader);
