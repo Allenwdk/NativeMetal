@@ -39988,6 +39988,7 @@ static inline Class nm_v2_device_superclass(void) {
     NMV2DeviceState *st = nm_v2_state(self);
     if (st && st->_devInfo.gpu_core_count) return st->_devInfo.gpu_core_count;
     if (st && st->_devInfo.chip_id == 0x43050C01u) return 12; // Adreno X1-85 (6 SPs / 12 Apple-equivalent GPU cores)
+    if (st && st->_devInfo.chip_id == NM_ADRENO732_CHIP_ID) return 6; // Adreno 732 (3 SPs / 6 Apple-equivalent GPU cores)
     return 8;
 }
 - (uint64_t)recommendedMaxWorkingSetSize {
@@ -47190,7 +47191,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_SDS");
         sDisableSds = (env != nullptr && env[0] == '1');
     });
-    const BOOL isA750Pso = (nm_v2_state_chip_id(st) == NM_ADRENO750_CHIP_ID);
+    const uint32_t psoChipId = nm_v2_state_chip_id(st);
+    const BOOL isBinningVscPso =
+        (psoChipId == NM_ADRENO750_CHIP_ID || psoChipId == NM_ADRENO732_CHIP_ID);
     uint32_t sdsWords[1024];
     uint32_t sdsWritten = 0u;
     if (!sDisableSds) {
@@ -47213,7 +47216,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_BINNING_VS");
         sDisableBinningVsBuild = (env != nullptr && env[0] != '\0' && env[0] != '0');
     });
-    if (isA750Pso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
+    if (isBinningVscPso && !sDisableSds && !sDisableBinningVsBuild && sdsWritten > 0u && linkedFromAir &&
         vsFn->_hasAirCompiled && vsHasAirSource &&
         vsFn->_airCompiled.reflection.output_count > 1u) {
         NMV2Function *binVs = nil;
@@ -47437,7 +47440,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // `SP_PS_CNTL_0.VARYING=0`, `EARLYPREAMBLE=0`) matching Mesa Turnip `tu_shader.cc:3028`
     // (`tu6_emit_vpc(..., NULL)`), even when a stripped binning VS is disabled or ineligible.
     // Otherwise VPC stalls 125-230ms per pass exporting varyings to a disabled FS!
-    if (isA750Pso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
+    if (isBinningVscPso && !sDisableSds && sdsWritten > 0u && pso->_binningSdsSlab == nil) {
         NmV2RenderPipelineDesc binTpl = pso->_descTemplate;
         binTpl.fs_flags = 0u;
         binTpl.ps_sysval_regs = 0u;
